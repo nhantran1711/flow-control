@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.flowcontrol.provider.CapacityGate;
+import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -63,7 +64,7 @@ class RouterTest {
     void roundRobinIsFairUnderConcurrency() {
         Router router = Router.roundRobin(List.of(a, b, c));
         int picksPerProvider = 10_000;
-        Map<SimulatedProvider, LongAdder> counts = new ConcurrentHashMap<>();
+        Map<Provider, LongAdder> counts = new ConcurrentHashMap<>();
 
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             for (int i = 0; i < 3 * picksPerProvider; i++) {
