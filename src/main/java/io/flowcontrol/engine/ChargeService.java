@@ -104,9 +104,47 @@ public class ChargeService {
                     "a charge with key " + key + " is still in progress");
         }
 
-        // The first request is done, so the second request can report its result without charging again
-        ChargeResult first = existing.result();
+        // The first request ended UNKNOWN: ask the same provider what really happened before deciding anything
+        Attempt known = existing.result().outcome() == ChargeOutcome.UNKNOWN ? resolve(key, existing) : existing;
 
-        return new Charge(first.outcome(), existing.provider(), first.reference(), first.latency(), true);
+        // The provider confirms nothing was charged, and resolve() freed the key, so this retry can charge for real
+        if (known.result().outcome().nothingCharged()) {
+            return charge(key, amountCents);
+        }
+
+        return toCharge(known, true);
+    }
+
+    // Asks the provider that got the request what happened, and updates what we remember once the answer is final
+    private Attempt resolve(String key, Attempt attempt) {
+        
+        // 1. Ask the provider what happened to the request with this key, which may still be running or may have finished
+        ChargeResult actual = attempt.provider().lookup(key).orElse(NEVER_ARRIVED);
+        Attempt known = attempt.withResult(actual);
+
+        // The provider still doesn't know what happened, so we can't decide yet
+        if (actual.outcome() == ChargeOutcome.UNKNOWN) {
+            return known; // still running at the provider: ask again later
+        }
+
+        // Conditional updates, so we never overwrite a newer attempt that another request stored meanwhile
+        if (actual.outcome().nothingCharged()) {
+            attempts.remove(key, attempt);
+        } else {
+            attempts.replace(key, attempt, known);
+        }
+
+        return known;
+    }
+
+    // True while we don't know the final outcome yet: still in progress here, or UNKNOWN after a timeout
+    private static boolean isUnresolved(Attempt attempt) {
+        return attempt.result() == null || attempt.result().outcome() == ChargeOutcome.UNKNOWN;
+    }
+
+    // Converts the internal Attempt to the public Charge, which includes whether this is a replay of an earlier request
+    private static Charge toCharge(Attempt attempt, boolean replayed) {
+        ChargeResult result = attempt.result();
+        return new Charge(result.outcome(), attempt.provider().getId(), result.reference(), result.latency(), replayed);
     }
 }
