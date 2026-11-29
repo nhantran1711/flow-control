@@ -146,6 +146,18 @@ class ChargeControllerTest {
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
     }
 
+    // GET needs to know whose key it is, so without Merchant-Id it's a 400 and the service is never asked
+    @Test
+    void statusWithoutMerchantIs400() throws Exception {
+        
+        // Merchant-Id must be 1-255 characters; anything else is a client bug (400)
+        mvc.perform(get("/charges/{key}", KEY)).andExpect(status().isBadRequest());
+        mvc.perform(get("/charges/{key}", KEY).header("Merchant-Id", " ")).andExpect(status().isBadRequest());
+
+        // Merchant-Id must be 1-255 characters; anything else is a client bug (400)
+        verifyNoInteractions(chargeService);
+    }
+
     private static MockHttpServletRequestBuilder postCharge(String key, long amountCents) {
         return postCharge(MERCHANT, key, amountCents);
     }
