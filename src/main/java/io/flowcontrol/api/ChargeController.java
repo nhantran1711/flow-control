@@ -43,17 +43,11 @@ public class ChargeController {
     @PostMapping
     public ResponseEntity<ChargeResponse> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
 
-        // Who is charging; each merchant has its own rate limit (in a real API this comes from authentication)
-        if (merchant.isBlank() || merchant.length() > MAX_KEY_LENGTH) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Merchant-Id must be 1-" + MAX_KEY_LENGTH + " characters");
-        }
-
         // Validate the request before doing any work, so the caller gets a fast answer for bad requests
-        if (key.isBlank() || key.length() > MAX_KEY_LENGTH) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Idempotency-Key must be 1-" + MAX_KEY_LENGTH + " characters");
-        }
+        requireHeader("Merchant-Id", merchant); // who is charging (in a real API this comes from authentication)
+        requireHeader("Idempotency-Key", key);
 
-        // Validate the request before doing any work, so the caller gets a fast answer for bad requests
+        // The amount must be positive; a zero or negative charge is a client bug (400)
         if (request.amountCents() <= 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "amountCents must be positive");
         }
@@ -72,10 +66,13 @@ public class ChargeController {
         return response.body(toResponse(charge));
     }
 
-    // Look up what happened to a charge, e.g. after an UNKNOWN; 200 with the outcome, or 404 if the key was never used
+    // Look up what happened to one of this merchant's charges, e.g. after an UNKNOWN; 404 if this merchant never used the key
     @GetMapping("/{key}")
-    public ChargeResponse status(@PathVariable("key") String key) {
-        return chargeService.status(key)
+    public ChargeResponse status(@RequestHeader("Merchant-Id") String merchant, @PathVariable("key") String key) {
+        
+        requireHeader("Merchant-Id", merchant);
+
+        return chargeService.status(merchant, key)
                 .map(ChargeController::toResponse)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no charge with key " + key));
     }
