@@ -32,7 +32,7 @@ class ChargeServiceTest {
     private static final long AMOUNT = 1_000;
 
     private final FakeProvider provider = new FakeProvider();
-    private final ChargeService service = new ChargeService(() -> provider, settings());
+    private final ChargeService service = new ChargeService(() -> provider, settings(1_000));
 
     @AfterEach
     void closeProvider() {
@@ -170,6 +170,37 @@ class ChargeServiceTest {
         assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
     }
 
+    // Over the global limit a new charge is THROTTLED, never sent, and its key freed so a later retry can charge
+    @Test
+    void overTheGlobalLimitIsThrottledAndNeverSent() throws InterruptedException {
+        ChargeService limited = new ChargeService(() -> provider, settings(1)); // 1 per second, burst 1
+        
+        provider.answers(approved("ref-1"));
+        limited.charge("first", AMOUNT);
+
+        // The second charge is over the limit, so it's throttled and never sent
+        Charge throttled = limited.charge(KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.THROTTLED, throttled.outcome());
+        assertEquals(1, provider.charges);
+        assertTrue(limited.status(KEY).isEmpty(), "key should be free after being throttled");
+        assertTrue(limited.retryAfter().compareTo(Duration.ZERO) > 0);
+    }
+
+    // Replays come from memory, so they're answered even when the global limit is used up
+    @Test
+    void replaysAreNeverThrottled() throws InterruptedException {
+        ChargeService limited = new ChargeService(() -> provider, settings(1));
+        
+        provider.answers(approved("ref-1"));
+        limited.charge(KEY, AMOUNT); // spends the only token
+
+        Charge replay = limited.charge(KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.APPROVED, replay.outcome());
+        assertTrue(replay.replayed());
+    }
+
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
@@ -238,9 +269,9 @@ class ChargeServiceTest {
         return () -> new ChargeResult(outcome, reference, Duration.ofMillis(10));
     }
 
-    // Only the timeout matters to ChargeService; the provider list just has to be valid
-    private static Settings settings() {
-        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0,
+    // Only the timeout and global limit matter to ChargeService; the provider list just has to be valid
+    private static Settings settings(int globalLimitPerSecond) {
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond,
                 List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0)));
     }
 }
