@@ -125,13 +125,17 @@ public class ChargeService {
         return own.compareTo(global) > 0 ? own : global;
     }
 
-    // What we know about a key, asking the provider first if it's still unresolved; empty if we've never seen the key
-    public Optional<Charge> status(String key) {
-        Attempt attempt = attempts.get(key);
+    // What we know about this merchant's key, asking the provider first if it's still unresolved; empty if never seen
+    public Optional<Charge> status(String merchant, String key) {
+        // 1. Look up the key in our memory, which may be unresolved (still in progress or UNKNOWN after a timeout)
+        ChargeKey id = new ChargeKey(merchant, key);
+        Attempt attempt = attempts.get(id);
+
+        // 2. If we don't know, or if we do but it's still unresolved, ask the provider what happened to the request with this key
         if (attempt == null) {
             return Optional.empty();
         }
-        return Optional.of(toCharge(isUnresolved(attempt) ? resolve(key, attempt) : attempt, true));
+        return Optional.of(toCharge(isUnresolved(attempt) ? resolve(id, attempt) : attempt, true));
     }
 
     // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
