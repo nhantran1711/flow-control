@@ -72,13 +72,13 @@ public class Main {
             }
         } // closing the executor waits for every caller to get an answer or give up
 
-        // Collect the results in the order the charges were sent, so we can report what the caller saw
-        List<ChargeResult> results = new ArrayList<>(futures.size());
-        for (Future<ChargeResult> future : futures) {
-            results.add(future.get());
+        // Collect the results in the order the charges were sent
+        List<Routed> routed = new ArrayList<>(futures.size());
+        for (Future<Routed> future : futures) {
+            routed.add(future.get());
         }
 
-        return results;
+        return routed;
     }
 
     // Prints one row per provider plus a total, comparing what the caller saw with what was actually charged
