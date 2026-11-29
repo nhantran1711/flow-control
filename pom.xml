@@ -4,6 +4,14 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
+    <!-- Inherit Spring Boot's defaults: tested versions of every library and plugin, so we don't pin them ourselves. -->
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.2.0</version>
+        <relativePath/>
+    </parent>
+
     <!-- Who we are: together these three form the project's unique "coordinates". -->
     <groupId>io.flowcontrol</groupId>
     <artifactId>flowcontrol</artifactId>
@@ -11,20 +19,31 @@
     <name>FlowControl</name>
 
     <properties>
-        <!-- Compile for Java 25 (the current LTS release), even though JDK 26 is installed. -->
-        <maven.compiler.release>25</maven.compiler.release>
-        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Compile for Java 25 (the current LTS release); the Spring Boot parent turns this into the compiler's release flag. -->
+        <java.version>25</java.version>
+        <!-- There are two main classes (the server and the standalone simulation), so name the one the jar starts. -->
+        <start-class>io.flowcontrol.FlowControlApplication</start-class>
     </properties>
 
-    <!-- No dependencies yet: steps 2-6 use only the standard Java library. -->
+    <dependencies>
+        <!-- Web server (embedded Tomcat) plus Spring MVC for REST controllers and JSON. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <!-- Health and metrics endpoints under /actuator; the base for Prometheus and Grafana later. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+    </dependencies>
 
     <build>
         <plugins>
-            <!-- Pin the compiler plugin version so the build is the same on every machine. -->
+            <!-- Adds `spring-boot:run` and packages a runnable jar with every dependency inside. -->
             <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.16.0</version>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
             </plugin>
         </plugins>
     </build>
