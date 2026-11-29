@@ -1,5 +1,6 @@
 package io.flowcontrol;
 
+import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
 import java.time.Duration;
@@ -51,21 +52,22 @@ public class FlowControlConfig {
     }
 
     /** All providers as one bean; Spring calls close() on shutdown, which waits for their leftover work. */
-    public record Providers(List<SimulatedProvider> all) implements AutoCloseable {
+    public record Providers(List<Provider> all) implements AutoCloseable {
 
         @Override
         public void close() {
-            all.forEach(SimulatedProvider::close);
+            all.forEach(Provider::close);
         }
     }
 
     @Bean
     Providers providers(Settings settings) {
-        List<SimulatedProvider> all = new ArrayList<>();
+        List<Provider> all = new ArrayList<>();
 
         // Create a provider for each entry in the settings, and log what was created so the user can see it
         for (ProviderSpec spec : settings.providers()) {
-            all.add(SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait()));
+            SimulatedProvider provider = SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait());
+            all.add(provider.limitedTo(spec.capacityPerSecond())); // never send more than it can handle
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
         }
 
