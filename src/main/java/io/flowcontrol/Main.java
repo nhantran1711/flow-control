@@ -1,6 +1,5 @@
 package io.flowcontrol;
 
-import io.flowcontrol.provider.CapacityGate;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.SimulatedProvider;
@@ -68,21 +67,9 @@ public class Main {
                 newProvider("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
     }
 
-    // Sizes a provider from its capacity with Little's law (in flight = rate x time)
+    // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
     private static SimulatedProvider newProvider(String id, int capacityPerSecond, Duration meanLatency, double failureRate) {
-        int workers = perSecondFor(capacityPerSecond, meanLatency);      // A: 500/s x 0.08 s = 40
-        int maxQueued = perSecondFor(capacityPerSecond, MAX_QUEUE_WAIT); // A: 500/s x 0.2 s = 100
-
-        // The provider's gate limits how many requests it works on at once, and how long a request may wait for a free worker
-        CapacityGate gate = new CapacityGate(workers, maxQueued, MAX_QUEUE_WAIT);
-
-
-        return new SimulatedProvider(id, meanLatency, failureRate, DECLINE_RATE, gate);
-    }
-
-    // How many requests arrive in `time` at `ratePerSecond`
-    private static int perSecondFor(int ratePerSecond, Duration time) {
-        return (int) Math.round(ratePerSecond * time.toNanos() / 1e9);
+        return SimulatedProvider.withCapacity(id, capacityPerSecond, meanLatency, failureRate, DECLINE_RATE, MAX_QUEUE_WAIT);
     }
 
     // Send charges at the given rate for the given duration, letting the router pick each one's provider
