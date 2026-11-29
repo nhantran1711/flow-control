@@ -1,44 +1,39 @@
 package io.flowcontrol.api;
 
-import io.flowcontrol.FlowControlConfig;
+import io.flowcontrol.engine.ChargeService;
+import io.flowcontrol.engine.ChargeService.Charge;
+import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
 import io.flowcontrol.provider.ChargeOutcome;
-import io.flowcontrol.provider.ChargeResult;
-import io.flowcontrol.provider.SimulatedProvider;
-import io.flowcontrol.routing.Router;
-import java.time.Duration;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
-/** The HTTP entry point: POST /charges picks a provider through the router and charges it. */
+/** The HTTP entry point: POST /charges with an Idempotency-Key header charges at most once per key. */
 @RestController
 @RequestMapping("/charges")
 public class ChargeController {
 
+    // Same limit as common payment APIs; keys are usually UUIDs
+    private static final int MAX_KEY_LENGTH = 255;
+
     /** The JSON body of POST /charges, e.g. {"amountCents": 1000} for $10.00. */
     public record ChargeRequest(long amountCents) {}
-
-
 
     /** The JSON answer: what happened, where, and how long the caller waited. */
     public record ChargeResponse(ChargeOutcome outcome, String provider, String reference, long latencyMs) {}
 
-
-
-
-    private final Router router;
-    private final Duration timeout;
+    private final ChargeService chargeService;
 
     // Constructor injection: Spring passes in the beans, so the fields can stay final
-    public ChargeController(Router router, FlowControlConfig.Settings settings) {
-        
-        this.router = router;
-        this.timeout = settings.timeout();
-
+    public ChargeController(ChargeService chargeService) {
+        this.chargeService = chargeService;
     }
 
     @PostMapping
@@ -70,7 +65,7 @@ public class ChargeController {
             case IN_PROGRESS -> HttpStatus.CONFLICT;
             case DIFFERENT_REQUEST -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
-        
+
         return ProblemDetail.forStatusAndDetail(status, e.getMessage());
     }
 
