@@ -96,6 +96,11 @@ public class ChargeService {
         return toCharge(sent.withResult(result), false);
     }
 
+    // How long a throttled client should wait before trying again
+    public Duration retryAfter() {
+        return globalLimit.timeUntilNextToken();
+    }
+
     // What we know about a key, asking the provider first if it's still unresolved; empty if we've never seen the key
     public Optional<Charge> status(String key) {
         Attempt attempt = attempts.get(key);
