@@ -12,16 +12,16 @@ class ChargeResultTest {
 
     private static final Duration LATENCY = Duration.ofMillis(80);
 
-    // FAILED, REJECTED and UNKNOWN never charged or never heard back, so a reference would be a lie
+    // FAILED, REJECTED, THROTTLED and UNKNOWN never charged or never heard back, so a reference would be a lie
     @ParameterizedTest
-    @EnumSource(value = ChargeOutcome.class, names = {"FAILED", "REJECTED", "UNKNOWN"})
+    @EnumSource(value = ChargeOutcome.class, names = {"FAILED", "REJECTED", "THROTTLED", "UNKNOWN"})
     void outcomeWithoutAChargeCannotHaveAReference(ChargeOutcome outcome) {
         assertThrows(IllegalArgumentException.class, () -> new ChargeResult(outcome, "provider-a_123", LATENCY));
     }
 
     // The same outcomes are fine without a reference
     @ParameterizedTest
-    @EnumSource(value = ChargeOutcome.class, names = {"FAILED", "REJECTED", "UNKNOWN"})
+    @EnumSource(value = ChargeOutcome.class, names = {"FAILED", "REJECTED", "THROTTLED", "UNKNOWN"})
     void outcomeWithoutAChargeIsValidWithNoReference(ChargeOutcome outcome) {
         assertDoesNotThrow(() -> new ChargeResult(outcome, null, LATENCY));
     }
