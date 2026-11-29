@@ -81,9 +81,35 @@ public class Main {
         return results;
     }
 
-    // Prints what the caller saw, then compares it with what the provider actually charged
-    private static void printReport(SimulatedProvider provider, int ratePerSecond, Duration duration, List<ChargeResult> results) {
-        
+    // Prints one row per provider plus a total, comparing what the caller saw with what was actually charged
+    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration duration, List<Routed> routed) {
+        System.out.printf("Load of %,d req/s for %d s, round robin, timeout %d ms: %,d charges%n",
+                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), routed.size());
+        System.out.printf("  %-11s %7s %9s %8s %7s %7s  %s%n",
+                "provider", "sent", "rejected", "unknown", "P50", "P99", "charged without caller knowing");
+
+        long ledgerApprovedTotal = 0;
+
+        // Print one row per provider, then a total row
+        for (SimulatedProvider provider : providers) {
+            List<ChargeResult> results = routed.stream()
+                    .filter(r -> r.provider() == provider)
+                    .map(Routed::result)
+                    .toList();
+
+            // How many charges the provider recorded as approved, even if the caller never got an answer
+            long ledgerApproved = provider.countInLedger(ChargeOutcome.APPROVED);
+            ledgerApprovedTotal += ledgerApproved;
+
+            // Print the row for this provider, including how many charges were approved but the caller never heard about
+            printRow(provider.getId(), results, ledgerApproved);
+        }
+
+        printRow("total", routed.stream().map(Routed::result).toList(), ledgerApprovedTotal);
+    }
+
+    // One row of the report: share rejected or unknown, answered latency, and approvals the caller never heard about
+    private static void printRow(String name, List<ChargeResult> results, long ledgerApproved) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
