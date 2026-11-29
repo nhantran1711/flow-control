@@ -53,9 +53,15 @@ public class Main {
     }
 
     // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
-    private static void runLoad(int ratePerSecond, Duration duration) throws Exception {
-        List<SimulatedProvider> providers = newProviders();
-        Router router = Router.roundRobin(providers);
+    private static void runLoad(int ratePerSecond, Duration duration, boolean limited) throws Exception {
+        List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
+
+        // With limits, each provider sits behind a token bucket at its capacity, so excess is refused before it's sent
+        List<Provider> routes = new ArrayList<>();
+        for (int i = 0; i < providers.size(); i++) {
+            routes.add(limited ? providers.get(i).limitedTo(SPECS.get(i).capacityPerSecond()) : providers.get(i));
+        }
+        Router router = Router.roundRobin(routes);
 
         List<Routed> routed;
 
