@@ -48,12 +48,17 @@ public class Main {
         return new SimulatedProvider("provider-a", Duration.ofMillis(80), 0.001, 0.02, gateA);
     }
 
-    // Send a load of charges to the provider at the given rate for the given duration, and return what the caller saw
-    private static List<ChargeResult> sendLoad(SimulatedProvider provider, int ratePerSecond, Duration duration) throws Exception {
-        
+    // How many requests arrive in `time` at `ratePerSecond`
+    private static int perSecondFor(int ratePerSecond, Duration time) {
+        return (int) Math.round(ratePerSecond * time.toNanos() / 1e9);
+    }
+
+    // Send charges at the given rate for the given duration, letting the router pick each one's provider
+    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration duration) throws Exception {
+
         // How many charges to send in total
         long totalCharges = ratePerSecond * duration.toSeconds();
-        List<Future<ChargeResult>> futures = new ArrayList<>();
+        List<Future<Routed>> futures = new ArrayList<>();
 
         // Use a virtual thread executor so that we can have many threads without using many OS threads
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -66,7 +71,9 @@ public class Main {
 
                 // Catch up to the schedule, then check again in about a millisecond
                 while (futures.size() < due) {
-                    futures.add(executor.submit(() -> provider.charge(1_000, TIMEOUT))); // $10.00, in cents
+                    SimulatedProvider provider = router.pick();
+                    futures.add(executor.submit(
+                            () -> new Routed(provider, provider.charge(1_000, TIMEOUT)))); // $10.00, in cents
                 }
                 Thread.sleep(1);
             }
