@@ -39,7 +39,7 @@ public class Main {
 
     
     // One charge's result, and which provider it was sent to
-    private record Routed(SimulatedProvider provider, ChargeResult result) {}
+    private record Routed(Provider provider, ChargeResult result) {}
 
 
 
@@ -65,20 +65,13 @@ public class Main {
             providers.forEach(SimulatedProvider::close);
         }
 
-        printReport(providers, ratePerSecond, duration, routed);
-    }
-
-    // The three providers from the scenario: capacity, mean latency and failure rate (1 - reliability)
-    private static List<SimulatedProvider> newProviders() {
-        return List.of(
-                newProvider("provider-a", 500, Duration.ofMillis(80), 0.001),   // 99.9% reliable
-                newProvider("provider-b", 300, Duration.ofMillis(120), 0.005),  // 99.5% reliable
-                newProvider("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
+        // Print a report comparing what the caller saw with what the providers actually did, including charges that were approved but the caller never heard about
+        printReport(providers, ratePerSecond, duration, limited, routed);
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
-    private static SimulatedProvider newProvider(String id, int capacityPerSecond, Duration meanLatency, double failureRate) {
-        return SimulatedProvider.withCapacity(id, capacityPerSecond, meanLatency, failureRate, DECLINE_RATE, MAX_QUEUE_WAIT);
+    private static SimulatedProvider newProvider(ProviderSpec spec) {
+        return SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), DECLINE_RATE, MAX_QUEUE_WAIT);
     }
 
     // Send charges at the given rate for the given duration, letting the router pick each one's provider
