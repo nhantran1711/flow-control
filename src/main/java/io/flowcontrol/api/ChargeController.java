@@ -41,8 +41,13 @@ public class ChargeController {
     }
 
     @PostMapping
-    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
-        
+    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
+
+        // Who is charging; each merchant has its own rate limit (in a real API this comes from authentication)
+        if (merchant.isBlank() || merchant.length() > MAX_KEY_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Merchant-Id must be 1-" + MAX_KEY_LENGTH + " characters");
+        }
+
         // Validate the request before doing any work, so the caller gets a fast answer for bad requests
         if (key.isBlank() || key.length() > MAX_KEY_LENGTH) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Idempotency-Key must be 1-" + MAX_KEY_LENGTH + " characters");
