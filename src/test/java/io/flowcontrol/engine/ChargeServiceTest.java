@@ -28,11 +28,12 @@ import org.junit.jupiter.api.Test;
 
 class ChargeServiceTest {
 
+    private static final String MERCHANT = "merchant-1";
     private static final String KEY = "key-1";
     private static final long AMOUNT = 1_000;
 
     private final FakeProvider provider = new FakeProvider();
-    private final ChargeService service = new ChargeService(() -> provider, settings(1_000));
+    private final ChargeService service = new ChargeService(() -> provider, settings(1_000, 1_000));
 
     @AfterEach
     void closeProvider() {
@@ -44,8 +45,8 @@ class ChargeServiceTest {
     void approvedChargeIsReplayedWithoutChargingAgain() throws InterruptedException {
         provider.answers(approved("ref-1"));
 
-        Charge first = service.charge(KEY, AMOUNT);
-        Charge retry = service.charge(KEY, AMOUNT);
+        Charge first = service.charge(MERCHANT, KEY, AMOUNT);
+        Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals(ChargeOutcome.APPROVED, first.outcome());
         assertFalse(first.replayed());
@@ -59,8 +60,8 @@ class ChargeServiceTest {
     void declinedChargeIsReplayedWithoutChargingAgain() throws InterruptedException {
         provider.answers(result(ChargeOutcome.DECLINED, "ref-1"));
 
-        service.charge(KEY, AMOUNT);
-        Charge retry = service.charge(KEY, AMOUNT);
+        service.charge(MERCHANT, KEY, AMOUNT);
+        Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals(ChargeOutcome.DECLINED, retry.outcome());
         assertTrue(retry.replayed());
@@ -71,9 +72,9 @@ class ChargeServiceTest {
     @Test
     void sameKeyWithDifferentAmountIsRefused() throws InterruptedException {
         provider.answers(approved("ref-1"));
-        service.charge(KEY, AMOUNT);
+        service.charge(MERCHANT, KEY, AMOUNT);
 
-        IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(KEY, AMOUNT + 1));
+        IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(MERCHANT, KEY, AMOUNT + 1));
 
         assertEquals(IdempotencyConflict.Reason.DIFFERENT_REQUEST, e.reason());
         assertEquals(1, provider.charges);
@@ -91,10 +92,10 @@ class ChargeServiceTest {
         });
 
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            Future<Charge> first = executor.submit(() -> service.charge(KEY, AMOUNT));
+            Future<Charge> first = executor.submit(() -> service.charge(MERCHANT, KEY, AMOUNT));
             assertTrue(atProvider.await(5, TimeUnit.SECONDS), "first charge never reached the provider");
 
-            IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(KEY, AMOUNT));
+            IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(MERCHANT, KEY, AMOUNT));
             assertEquals(IdempotencyConflict.Reason.IN_PROGRESS, e.reason());
 
             release.countDown();
@@ -108,10 +109,10 @@ class ChargeServiceTest {
     void nothingChargedFreesTheKeyForARealRetry() throws InterruptedException {
         provider.answers(result(ChargeOutcome.FAILED, null), approved("ref-2"));
 
-        assertEquals(ChargeOutcome.FAILED, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(ChargeOutcome.FAILED, service.charge(MERCHANT, KEY, AMOUNT).outcome());
         assertTrue(service.status(KEY).isEmpty(), "key should be free after nothing was charged");
 
-        Charge retry = service.charge(KEY, AMOUNT);
+        Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
         assertEquals("ref-2", retry.reference());
         assertFalse(retry.replayed());
         assertEquals(2, provider.charges);
@@ -121,10 +122,10 @@ class ChargeServiceTest {
     @Test
     void unknownIsResolvedByLookupOnRetry() throws InterruptedException {
         provider.answers(unknown());
-        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(MERCHANT, KEY, AMOUNT).outcome());
 
         provider.lookupAnswer = Optional.of(approved("ref-1").call());
-        Charge retry = service.charge(KEY, AMOUNT);
+        Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals(ChargeOutcome.APPROVED, retry.outcome());
         assertEquals("ref-1", retry.reference());
@@ -136,11 +137,11 @@ class ChargeServiceTest {
     @Test
     void unknownStillRunningStaysUnknown() throws InterruptedException {
         provider.answers(unknown());
-        service.charge(KEY, AMOUNT);
+        service.charge(MERCHANT, KEY, AMOUNT);
 
         provider.lookupAnswer = Optional.of(unknown().call());
 
-        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(MERCHANT, KEY, AMOUNT).outcome());
         assertEquals(1, provider.charges);
     }
 
@@ -148,10 +149,10 @@ class ChargeServiceTest {
     @Test
     void unknownThatNeverArrivedIsChargedOnRetry() throws InterruptedException {
         provider.answers(unknown(), approved("ref-2"));
-        service.charge(KEY, AMOUNT);
+        service.charge(MERCHANT, KEY, AMOUNT);
 
         provider.lookupAnswer = Optional.empty();
-        Charge retry = service.charge(KEY, AMOUNT);
+        Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals("ref-2", retry.reference());
         assertFalse(retry.replayed());
@@ -162,7 +163,7 @@ class ChargeServiceTest {
     @Test
     void statusResolvesUnknownAndRemembersTheAnswer() throws InterruptedException {
         provider.answers(unknown());
-        service.charge(KEY, AMOUNT);
+        service.charge(MERCHANT, KEY, AMOUNT);
         provider.lookupAnswer = Optional.of(approved("ref-1").call());
 
         assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
@@ -173,29 +174,55 @@ class ChargeServiceTest {
     // Over the global limit a new charge is THROTTLED, never sent, and its key freed so a later retry can charge
     @Test
     void overTheGlobalLimitIsThrottledAndNeverSent() throws InterruptedException {
-        ChargeService limited = new ChargeService(() -> provider, settings(1)); // 1 per second, burst 1
+        ChargeService limited = new ChargeService(() -> provider, settings(1, 1_000)); // global 1 per second, burst 1
         
         provider.answers(approved("ref-1"));
-        limited.charge("first", AMOUNT);
+        limited.charge(MERCHANT, "first", AMOUNT);
 
         // The second charge is over the limit, so it's throttled and never sent
-        Charge throttled = limited.charge(KEY, AMOUNT);
+        Charge throttled = limited.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals(ChargeOutcome.THROTTLED, throttled.outcome());
         assertEquals(1, provider.charges);
         assertTrue(limited.status(KEY).isEmpty(), "key should be free after being throttled");
-        assertTrue(limited.retryAfter().compareTo(Duration.ZERO) > 0);
+        assertTrue(limited.retryAfter(MERCHANT).compareTo(Duration.ZERO) > 0);
+    }
+
+    // A merchant over its own limit is throttled, while another merchant can still charge
+    @Test
+    void merchantOverItsOwnLimitDoesNotBlockOthers() throws InterruptedException {
+        ChargeService limited = new ChargeService(() -> provider, settings(1_000, 1)); // each merchant 1 per second
+        provider.answers(approved("ref-1"), approved("ref-2"));
+        limited.charge("noisy", "k1", AMOUNT);
+
+        assertEquals(ChargeOutcome.THROTTLED, limited.charge("noisy", "k2", AMOUNT).outcome());
+        assertEquals(ChargeOutcome.APPROVED, limited.charge("quiet", "k3", AMOUNT).outcome());
+        assertTrue(limited.retryAfter("noisy").compareTo(Duration.ZERO) > 0);
+        assertEquals(Duration.ZERO, limited.retryAfter("never-charged"));
+    }
+
+    // The merchant limit is checked first, so a noisy merchant's refused requests don't use up the shared global budget
+    @Test
+    void refusedMerchantRequestsDoNotSpendTheGlobalBudget() throws InterruptedException {
+        ChargeService limited = new ChargeService(() -> provider, settings(20, 10)); // global burst 2, merchant burst 1
+        provider.answers(approved("ref-1"), approved("ref-2"));
+        limited.charge("noisy", "k1", AMOUNT); // global: 1 token left
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals(ChargeOutcome.THROTTLED, limited.charge("noisy", "spam-" + i, AMOUNT).outcome());
+        }
+        assertEquals(ChargeOutcome.APPROVED, limited.charge("quiet", "k2", AMOUNT).outcome(), "the last global token is still there");
     }
 
     // Replays come from memory, so they're answered even when the global limit is used up
     @Test
     void replaysAreNeverThrottled() throws InterruptedException {
-        ChargeService limited = new ChargeService(() -> provider, settings(1));
+        ChargeService limited = new ChargeService(() -> provider, settings(1, 1_000));
         
         provider.answers(approved("ref-1"));
-        limited.charge(KEY, AMOUNT); // spends the only token
+        limited.charge(MERCHANT, KEY, AMOUNT); // spends the only token
 
-        Charge replay = limited.charge(KEY, AMOUNT);
+        Charge replay = limited.charge(MERCHANT, KEY, AMOUNT);
 
         assertEquals(ChargeOutcome.APPROVED, replay.outcome());
         assertTrue(replay.replayed());
@@ -211,12 +238,12 @@ class ChargeServiceTest {
     @Test
     void providerCrashHoldsTheKeyAsUnknown() throws InterruptedException {
         provider.answers(() -> { throw new IllegalStateException("provider crashed"); });
-        assertThrows(IllegalStateException.class, () -> service.charge(KEY, AMOUNT));
+        assertThrows(IllegalStateException.class, () -> service.charge(MERCHANT, KEY, AMOUNT));
 
         provider.lookupAnswer = Optional.of(unknown().call());
 
         assertEquals(ChargeOutcome.UNKNOWN, service.status(KEY).orElseThrow().outcome());
-        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(MERCHANT, KEY, AMOUNT).outcome());
         assertEquals(1, provider.charges);
     }
 
@@ -269,9 +296,9 @@ class ChargeServiceTest {
         return () -> new ChargeResult(outcome, reference, Duration.ofMillis(10));
     }
 
-    // Only the timeout and global limit matter to ChargeService; the provider list just has to be valid
-    private static Settings settings(int globalLimitPerSecond) {
-        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond,
+    // Only the timeout and the limits matter to ChargeService; the provider list just has to be valid
+    private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond) {
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond,
                 List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0)));
     }
 }
