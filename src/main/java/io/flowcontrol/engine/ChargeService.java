@@ -34,7 +34,7 @@ public class ChargeService {
 
         private final Reason reason;
 
-        IdempotencyConflict(Reason reason, String message) {
+        public IdempotencyConflict(Reason reason, String message) {
             super(message);
             this.reason = reason;
         }
