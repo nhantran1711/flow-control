@@ -78,7 +78,7 @@ class ChargeControllerTest {
     // Other outcomes carry no Retry-After
     @Test
     void onlyThrottledChargesHaveRetryAfter() throws Exception {
-        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", false));
+        when(chargeService.charge(MERCHANT, KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", false));
 
         // The Retry-After header is only for throttled charges, so the client doesn't wait unnecessarily
         mvc.perform(postCharge(KEY, 1_000)).andExpect(header().doesNotExist("Retry-After"));
@@ -91,9 +91,12 @@ class ChargeControllerTest {
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
         mvc.perform(postCharge("k".repeat(256), 1_000)).andExpect(status().isBadRequest());
         mvc.perform(postCharge(KEY, 0)).andExpect(status().isBadRequest());
-        mvc.perform(post("/charges").contentType(MediaType.APPLICATION_JSON).content("{\"amountCents\": 1000}"))
+        mvc.perform(post("/charges").header("Merchant-Id", MERCHANT).contentType(MediaType.APPLICATION_JSON).content("{\"amountCents\": 1000}"))
                 .andExpect(status().isBadRequest()); // no Idempotency-Key header
-        mvc.perform(post("/charges").header("Idempotency-Key", KEY).contentType(MediaType.APPLICATION_JSON).content("{oops"))
+        mvc.perform(postCharge(" ", KEY, 1_000)).andExpect(status().isBadRequest()); // blank merchant
+        mvc.perform(post("/charges").header("Idempotency-Key", KEY).contentType(MediaType.APPLICATION_JSON).content("{\"amountCents\": 1000}"))
+                .andExpect(status().isBadRequest()); // no Merchant-Id header
+        mvc.perform(post("/charges").header("Merchant-Id", MERCHANT).header("Idempotency-Key", KEY).contentType(MediaType.APPLICATION_JSON).content("{oops"))
                 .andExpect(status().isBadRequest()); // not JSON
 
         verifyNoInteractions(chargeService);
@@ -102,7 +105,7 @@ class ChargeControllerTest {
     // A key that's busy is 409, so the client retries shortly; the reason is in the problem detail
     @Test
     void keyInProgressIs409() throws Exception {
-        when(chargeService.charge(anyString(), anyLong())).thenThrow(
+        when(chargeService.charge(anyString(), anyString(), anyLong())).thenThrow(
                 new IdempotencyConflict(IdempotencyConflict.Reason.IN_PROGRESS, "still in progress"));
 
         mvc.perform(postCharge(KEY, 1_000))
@@ -114,7 +117,7 @@ class ChargeControllerTest {
     // A key reused for another amount is a client bug, 422, so the client must not just retry
     @Test
     void keyReusedForDifferentRequestIs422() throws Exception {
-        when(chargeService.charge(anyString(), anyLong())).thenThrow(
+        when(chargeService.charge(anyString(), anyString(), anyLong())).thenThrow(
                 new IdempotencyConflict(IdempotencyConflict.Reason.DIFFERENT_REQUEST, "different amount"));
 
         mvc.perform(postCharge(KEY, 1_000))
@@ -143,7 +146,12 @@ class ChargeControllerTest {
     }
 
     private static MockHttpServletRequestBuilder postCharge(String key, long amountCents) {
+        return postCharge(MERCHANT, key, amountCents);
+    }
+
+    private static MockHttpServletRequestBuilder postCharge(String merchant, String key, long amountCents) {
         return post("/charges")
+                .header("Merchant-Id", merchant)
                 .header("Idempotency-Key", key)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"amountCents\": " + amountCents + "}");
