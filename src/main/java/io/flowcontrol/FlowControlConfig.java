@@ -30,6 +30,11 @@ public class FlowControlConfig {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
             Objects.requireNonNull(maxQueueWait, "flowcontrol.max-queue-wait");
 
+            // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
+            if (globalLimitPerSecond < 1) {
+                throw new IllegalArgumentException("flowcontrol.global-limit-per-second must be at least 1");
+            }
+
             // Immutable copy of the list, so nobody can change the settings after startup
             if (providers == null || providers.isEmpty()) {
                 throw new IllegalArgumentException("flowcontrol.providers is empty");
