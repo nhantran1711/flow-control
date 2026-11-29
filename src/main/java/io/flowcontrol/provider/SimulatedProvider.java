@@ -89,7 +89,25 @@ public class SimulatedProvider implements AutoCloseable {
         }
     }
 
-    // How many charges with this outcome are in the provider's own books
+    // What happened to the request with this key: empty if it never arrived, UNKNOWN while it's still running
+    public Optional<ChargeResult> lookup(String idempotencyKey) {
+        
+        // 1. Look up the call by its idempotency key
+        Future<ChargeResult> call = calls.get(idempotencyKey);
+
+        // 2. If the call is still running, return UNKNOWN; if it finished, return its result; if it never arrived, return empty
+        if (call == null) {
+            return Optional.empty();
+        }
+
+        // 3. If the call is still running, return UNKNOWN; if it finished, return its result; if it never arrived, return empty
+        if (call.state() != Future.State.SUCCESS) {
+            return Optional.of(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO));
+        }
+        return Optional.of(call.resultNow());
+    }
+
+    // How many finished charges with this outcome are in the provider's own books
     public long countInLedger(ChargeOutcome outcome) {
         return calls.values().stream()
                 .filter(call -> call.state() == Future.State.SUCCESS)
