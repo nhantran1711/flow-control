@@ -61,7 +61,12 @@ public class SimulatedProvider implements AutoCloseable {
 
         // 2. Wait for the answer, but only up to the timeout
         try {
-            return call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            ChargeResult answer = call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+
+            // Report how long the caller waited, which includes any delay in getting the answer back
+            return new ChargeResult(answer.outcome(), answer.reference(), Duration.ofNanos(System.nanoTime() - start));
+
+            
         } catch (TimeoutException e) {
             // Deliberately no call.cancel(): a request that has been sent can't be taken back
             return new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ofNanos(System.nanoTime() - start));
