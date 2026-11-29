@@ -40,12 +40,24 @@ public class Main {
         printReport(provider, ratePerSecond, duration, results);
     }
 
-    private static SimulatedProvider newProviderA() {
-        // Create a capacity gate with 40 workers, a queue of 100, and a max wait of 200ms
-        CapacityGate gateA = new CapacityGate(40, 100, Duration.ofMillis(200));
+    // The three providers from the scenario: capacity, mean latency and failure rate (1 - reliability)
+    private static List<SimulatedProvider> newProviders() {
+        return List.of(
+                newProvider("provider-a", 500, Duration.ofMillis(80), 0.001),   // 99.9% reliable
+                newProvider("provider-b", 300, Duration.ofMillis(120), 0.005),  // 99.5% reliable
+                newProvider("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
+    }
 
-        // Create a simulated provider with a mean latency of 80ms, a 0.1% failure rate, and a 2% decline rate
-        return new SimulatedProvider("provider-a", Duration.ofMillis(80), 0.001, 0.02, gateA);
+    // Sizes a provider from its capacity with Little's law (in flight = rate x time)
+    private static SimulatedProvider newProvider(String id, int capacityPerSecond, Duration meanLatency, double failureRate) {
+        int workers = perSecondFor(capacityPerSecond, meanLatency);      // A: 500/s x 0.08 s = 40
+        int maxQueued = perSecondFor(capacityPerSecond, MAX_QUEUE_WAIT); // A: 500/s x 0.2 s = 100
+
+        // The provider's gate limits how many requests it works on at once, and how long a request may wait for a free worker
+        CapacityGate gate = new CapacityGate(workers, maxQueued, MAX_QUEUE_WAIT);
+
+        
+        return new SimulatedProvider(id, meanLatency, failureRate, DECLINE_RATE, gate);
     }
 
     // How many requests arrive in `time` at `ratePerSecond`
