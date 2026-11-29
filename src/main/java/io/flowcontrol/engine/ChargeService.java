@@ -58,32 +58,32 @@ public class ChargeService {
 
     public Charge charge(String key, long amountCents) throws InterruptedException {
 
-        // 1. Claim the key atomically: only one request per key ever gets past this line
-        Attempt existing = attempts.putIfAbsent(key, new Attempt(amountCents, null, null));
+        // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
+        SimulatedProvider provider = router.pick();
+        Attempt sent = new Attempt(amountCents, provider, null);
+
+        // 2. Claim the key atomically: only one request per key ever gets past this line
+        Attempt existing = attempts.putIfAbsent(key, sent);
         if (existing != null) {
-            return replay(key, existing, amountCents);
+            return retry(key, existing, amountCents);
         }
 
-        // 2. We own the key: route and charge
-        SimulatedProvider provider = router.pick();
+        // 3. We own the key: charge
         ChargeResult result;
 
         try {
-            result = provider.charge(amountCents, timeout);
-
+            result = provider.charge(key, amountCents, timeout);
         } catch (InterruptedException | RuntimeException e) {
             // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
-            ChargeResult unknown = new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO);
-            attempts.put(key, new Attempt(amountCents, provider.getId(), unknown));
-            
+            attempts.put(key, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
             throw e;
         }
 
-        // 3. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
+        // 4. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
         if (result.outcome().nothingCharged()) {
             attempts.remove(key);
         } else {
-            attempts.put(key, new Attempt(amountCents, provider.getId(), result));
+            attempts.put(key, sent.withResult(result));
         }
 
         return toCharge(sent.withResult(result), false);
