@@ -113,9 +113,16 @@ public class ChargeService {
         return toCharge(sent.withResult(result), false);
     }
 
-    // How long a throttled client should wait before trying again
-    public Duration retryAfter() {
-        return globalLimit.timeUntilNextToken();
+    // How long a throttled merchant should wait before trying again: until both its own and the global limit allow it
+    public Duration retryAfter(String merchant) {
+
+        // 1. How long until this merchant's bucket has a token, or zero if it isn't tracked (it would get a full bucket)
+        Duration own = merchantLimits.timeUntilNextToken(merchant);
+
+        // 2. How long until the global bucket has a token, or zero if it isn't tracked (it would get a full bucket)
+        Duration global = globalLimit.timeUntilNextToken();
+
+        return own.compareTo(global) > 0 ? own : global;
     }
 
     // What we know about a key, asking the provider first if it's still unresolved; empty if we've never seen the key
