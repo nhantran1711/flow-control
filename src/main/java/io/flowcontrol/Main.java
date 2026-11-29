@@ -6,7 +6,6 @@ import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.SimulatedProvider;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -46,15 +45,13 @@ public class Main {
         CapacityGate gateA = new CapacityGate(40, 100, Duration.ofMillis(200));
 
         // Create a simulated provider with a mean latency of 80ms, a 0.1% failure rate, and a 2% decline rate
-        SimulatedProvider providerA = new SimulatedProvider("provider-a", Duration.ofMillis(80), 0.001, 0.02, gateA);
-
-        // Provider A can handle about 500 req/s. Send it a load well under that, then 4x over it.
-        runLoad(providerA, 400, Duration.ofSeconds(5));
-        runLoad(providerA, 2_000, Duration.ofSeconds(5));
+        return new SimulatedProvider("provider-a", Duration.ofMillis(80), 0.001, 0.02, gateA);
     }
 
-    // Run a load test against a provider, sending requests at the given rate for the given duration.
-    private static void runLoad(SimulatedProvider provider, int ratePerSecond, Duration duration) throws Exception {
+    // Send a load of charges to the provider at the given rate for the given duration, and return what the caller saw
+    private static List<ChargeResult> sendLoad(SimulatedProvider provider, int ratePerSecond, Duration duration) throws Exception {
+        
+        // How many charges to send in total
         long totalCharges = ratePerSecond * duration.toSeconds();
         List<Future<ChargeResult>> futures = new ArrayList<>();
 
@@ -69,13 +66,24 @@ public class Main {
 
                 // Catch up to the schedule, then check again in about a millisecond
                 while (futures.size() < due) {
-                    futures.add(executor.submit(() -> provider.charge(1_000))); // $10.00, in cents
+                    futures.add(executor.submit(() -> provider.charge(1_000, TIMEOUT))); // $10.00, in cents
                 }
                 Thread.sleep(1);
             }
-        } // closing the executor waits for every charge to finish
+        } // closing the executor waits for every caller to get an answer or give up
 
-        // Tally outcomes, and keep the latency of every charge that got a worker
+        // Collect the results in the order the charges were sent, so we can report what the caller saw
+        List<ChargeResult> results = new ArrayList<>(futures.size());
+        for (Future<ChargeResult> future : futures) {
+            results.add(future.get());
+        }
+
+        return results;
+    }
+
+    // Prints what the caller saw, then compares it with what the provider actually charged
+    private static void printReport(SimulatedProvider provider, int ratePerSecond, Duration duration, List<ChargeResult> results) {
+        
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
