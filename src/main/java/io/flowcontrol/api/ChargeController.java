@@ -8,6 +8,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -15,7 +17,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
-/** The HTTP entry point: POST /charges with an Idempotency-Key header charges at most once per key. */
+/** The HTTP entry point: POST /charges charges at most once per Idempotency-Key; GET /charges/{key} says what happened. */
 @RestController
 @RequestMapping("/charges")
 public class ChargeController {
@@ -52,10 +54,21 @@ public class ChargeController {
         // The service routes and charges, or replays the stored result if this key was seen before
         Charge charge = chargeService.charge(key, request.amountCents());
 
-        ChargeResponse body = new ChargeResponse(charge.outcome(), charge.provider(), charge.reference(), charge.latency().toMillis());
         return ResponseEntity.status(statusFor(charge.outcome()))
                 .header("Idempotent-Replayed", String.valueOf(charge.replayed()))
-                .body(body);
+                .body(toResponse(charge));
+    }
+
+    // Look up what happened to a charge, e.g. after an UNKNOWN; 200 with the outcome, or 404 if the key was never used
+    @GetMapping("/{key}")
+    public ChargeResponse status(@PathVariable("key") String key) {
+        return chargeService.status(key)
+                .map(ChargeController::toResponse)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no charge with key " + key));
+    }
+
+    private static ChargeResponse toResponse(Charge charge) {
+        return new ChargeResponse(charge.outcome(), charge.provider(), charge.reference(), charge.latency().toMillis());
     }
 
     // A key that's busy is a timing problem (409, retry later); a key reused for another request is a client bug (422)
