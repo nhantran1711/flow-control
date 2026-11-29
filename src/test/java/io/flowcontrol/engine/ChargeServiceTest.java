@@ -1,0 +1,246 @@
+package io.flowcontrol.engine;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.FlowControlConfig.Settings;
+import io.flowcontrol.engine.ChargeService.Charge;
+import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
+import io.flowcontrol.provider.CapacityGate;
+import io.flowcontrol.provider.ChargeOutcome;
+import io.flowcontrol.provider.ChargeResult;
+import io.flowcontrol.provider.SimulatedProvider;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+class ChargeServiceTest {
+
+    private static final String KEY = "key-1";
+    private static final long AMOUNT = 1_000;
+
+    private final FakeProvider provider = new FakeProvider();
+    private final ChargeService service = new ChargeService(() -> provider, settings());
+
+    @AfterEach
+    void closeProvider() {
+        provider.close();
+    }
+
+    // An approved charge is stored, so a retry gets the same answer and the provider isn't charged twice
+    @Test
+    void approvedChargeIsReplayedWithoutChargingAgain() throws InterruptedException {
+        provider.answers(approved("ref-1"));
+
+        Charge first = service.charge(KEY, AMOUNT);
+        Charge retry = service.charge(KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.APPROVED, first.outcome());
+        assertFalse(first.replayed());
+        assertEquals("ref-1", retry.reference());
+        assertTrue(retry.replayed());
+        assertEquals(1, provider.charges);
+    }
+
+    // A decline is final too, so a retry replays it instead of trying the card again
+    @Test
+    void declinedChargeIsReplayedWithoutChargingAgain() throws InterruptedException {
+        provider.answers(result(ChargeOutcome.DECLINED, "ref-1"));
+
+        service.charge(KEY, AMOUNT);
+        Charge retry = service.charge(KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.DECLINED, retry.outcome());
+        assertTrue(retry.replayed());
+        assertEquals(1, provider.charges);
+    }
+
+    // Reusing a key for a different amount is a client bug, refused as DIFFERENT_REQUEST (HTTP 422)
+    @Test
+    void sameKeyWithDifferentAmountIsRefused() throws InterruptedException {
+        provider.answers(approved("ref-1"));
+        service.charge(KEY, AMOUNT);
+
+        IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(KEY, AMOUNT + 1));
+
+        assertEquals(IdempotencyConflict.Reason.DIFFERENT_REQUEST, e.reason());
+        assertEquals(1, provider.charges);
+    }
+
+    // A second request while the first is still at the provider is refused as IN_PROGRESS (HTTP 409)
+    @Test
+    void sameKeyWhileFirstIsStillRunningIsRefused() throws Exception {
+        CountDownLatch atProvider = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        provider.answers(() -> {
+            atProvider.countDown();
+            release.await(); // hold the first charge open until the test lets it finish
+            return approved("ref-1").call();
+        });
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Charge> first = executor.submit(() -> service.charge(KEY, AMOUNT));
+            assertTrue(atProvider.await(5, TimeUnit.SECONDS), "first charge never reached the provider");
+
+            IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(KEY, AMOUNT));
+            assertEquals(IdempotencyConflict.Reason.IN_PROGRESS, e.reason());
+
+            release.countDown();
+            assertEquals(ChargeOutcome.APPROVED, first.get(5, TimeUnit.SECONDS).outcome());
+        }
+        assertEquals(1, provider.charges);
+    }
+
+    // FAILED charged nothing, so the key is freed and the retry is a real second attempt
+    @Test
+    void nothingChargedFreesTheKeyForARealRetry() throws InterruptedException {
+        provider.answers(result(ChargeOutcome.FAILED, null), approved("ref-2"));
+
+        assertEquals(ChargeOutcome.FAILED, service.charge(KEY, AMOUNT).outcome());
+        assertTrue(service.status(KEY).isEmpty(), "key should be free after nothing was charged");
+
+        Charge retry = service.charge(KEY, AMOUNT);
+        assertEquals("ref-2", retry.reference());
+        assertFalse(retry.replayed());
+        assertEquals(2, provider.charges);
+    }
+
+    // A retry after UNKNOWN asks the provider, finds the charge went through, and replays it without charging again
+    @Test
+    void unknownIsResolvedByLookupOnRetry() throws InterruptedException {
+        provider.answers(unknown());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+
+        provider.lookupAnswer = Optional.of(approved("ref-1").call());
+        Charge retry = service.charge(KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.APPROVED, retry.outcome());
+        assertEquals("ref-1", retry.reference());
+        assertTrue(retry.replayed());
+        assertEquals(1, provider.charges);
+    }
+
+    // While the provider is still working on it, a retry stays UNKNOWN and must not charge again
+    @Test
+    void unknownStillRunningStaysUnknown() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(KEY, AMOUNT);
+
+        provider.lookupAnswer = Optional.of(unknown().call());
+
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(1, provider.charges);
+    }
+
+    // If the provider never received the request, nothing was charged, so the retry charges for real
+    @Test
+    void unknownThatNeverArrivedIsChargedOnRetry() throws InterruptedException {
+        provider.answers(unknown(), approved("ref-2"));
+        service.charge(KEY, AMOUNT);
+
+        provider.lookupAnswer = Optional.empty();
+        Charge retry = service.charge(KEY, AMOUNT);
+
+        assertEquals("ref-2", retry.reference());
+        assertFalse(retry.replayed());
+        assertEquals(2, provider.charges);
+    }
+
+    // status() resolves an UNKNOWN through lookup too, then remembers the answer so it doesn't ask again
+    @Test
+    void statusResolvesUnknownAndRemembersTheAnswer() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(approved("ref-1").call());
+
+        assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
+        provider.lookupAnswer = Optional.empty(); // the next status must come from memory, not the provider
+        assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
+    }
+
+    // A key that was never used has no status
+    @Test
+    void statusOfUnusedKeyIsEmpty() {
+        assertTrue(service.status("never-used").isEmpty());
+    }
+
+    // If the provider call blows up, the request may still have arrived, so the key is held as UNKNOWN, not freed
+    @Test
+    void providerCrashHoldsTheKeyAsUnknown() throws InterruptedException {
+        provider.answers(() -> { throw new IllegalStateException("provider crashed"); });
+        assertThrows(IllegalStateException.class, () -> service.charge(KEY, AMOUNT));
+
+        provider.lookupAnswer = Optional.of(unknown().call());
+
+        assertEquals(ChargeOutcome.UNKNOWN, service.status(KEY).orElseThrow().outcome());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(KEY, AMOUNT).outcome());
+        assertEquals(1, provider.charges);
+    }
+
+    // One scripted provider answer; may block or throw, like a real call
+    @FunctionalInterface
+    private interface Answer {
+        ChargeResult call() throws InterruptedException;
+    }
+
+    // A provider whose answers each test scripts in advance, and which counts how often it was charged
+    private static final class FakeProvider extends SimulatedProvider {
+
+        private final Queue<Answer> answers = new ArrayDeque<>();
+        private Optional<ChargeResult> lookupAnswer = Optional.empty();
+        private volatile int charges = 0;
+
+        FakeProvider() {
+            super("fake", Duration.ZERO, 0, 0, new CapacityGate(1, 0, Duration.ZERO));
+        }
+
+        void answers(Answer... next) {
+            answers.addAll(List.of(next));
+        }
+
+        @Override
+        public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
+            Answer next;
+            synchronized (this) {
+                charges++;
+                next = answers.remove(); // throws if a test charges more often than it scripted
+            }
+            return next.call();
+        }
+
+        @Override
+        public Optional<ChargeResult> lookup(String idempotencyKey) {
+            return lookupAnswer;
+        }
+    }
+
+    private static Answer approved(String reference) {
+        return result(ChargeOutcome.APPROVED, reference);
+    }
+
+    private static Answer unknown() {
+        return result(ChargeOutcome.UNKNOWN, null);
+    }
+
+    private static Answer result(ChargeOutcome outcome, String reference) {
+        return () -> new ChargeResult(outcome, reference, Duration.ofMillis(10));
+    }
+
+    // Only the timeout matters to ChargeService; the provider list just has to be valid
+    private static Settings settings() {
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0,
+                List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0)));
+    }
+}
