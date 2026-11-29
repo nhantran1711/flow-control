@@ -59,4 +59,47 @@ class KeyedLimiterTest {
         assertTrue(limiter.tryAcquire("c"), "once a and b refill there's room again");
     }
 
+    // A key already tracked is never refused because of the cap, only by its own bucket
+    @Test
+    void trackedKeysAreNotAffectedByTheCap() {
+        KeyedLimiter limiter = limiter(1);
+        limiter.tryAcquire("a");
+        advance(100);
+
+        assertTrue(limiter.tryAcquire("a"));
+    }
+
+    // Retry-After is per key: the busy key waits, an untracked key could go now
+    @Test
+    void reportsTheWaitPerKey() {
+        KeyedLimiter limiter = limiter(100);
+        limiter.tryAcquire("a");
+
+        assertEquals(Duration.ofMillis(100), limiter.timeUntilNextToken("a"));
+        assertEquals(Duration.ZERO, limiter.timeUntilNextToken("never-seen"));
+    }
+
+    // Many threads on one key can't spend more than its bucket holds
+    @Test
+    void neverGrantsMoreThanTheBucketHoldsUnderConcurrency() {
+        KeyedLimiter limiter = new KeyedLimiter(() -> new TokenBucket(1, 100, now::get), 10);
+        LongAdder granted = new LongAdder();
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 5_000; i++) {
+                executor.submit(() -> { if (limiter.tryAcquire("m1")) granted.increment(); });
+            }
+        }
+        assertEquals(100, granted.sum());
+    }
+
+    // A cap below one key could never track anyone, so it's a config error
+    @Test
+    void rejectsImpossibleCap() {
+        assertThrows(IllegalArgumentException.class, () -> limiter(0));
+    }
+
+    private void advance(long millis) {
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+    }
 }
