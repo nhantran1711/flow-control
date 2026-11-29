@@ -5,6 +5,7 @@ import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
+import java.io.Serial;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -24,6 +25,10 @@ public class ChargeService {
 
         /** Why the key was refused. */
         public enum Reason { IN_PROGRESS, DIFFERENT_REQUEST }
+
+        // Exceptions are Serializable, so they declare a version number for their serialized form
+        @Serial
+        private static final long serialVersionUID = 1L;
 
         private final Reason reason;
 
