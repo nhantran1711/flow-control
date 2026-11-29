@@ -40,7 +40,7 @@ class ChargeControllerTest {
 
     // Each outcome gets the status that tells the client what to do next, and the outcome in the body
     @ParameterizedTest
-    @CsvSource({"APPROVED, 201", "DECLINED, 402", "FAILED, 502", "REJECTED, 503", "UNKNOWN, 202"})
+    @CsvSource({"APPROVED, 201", "DECLINED, 402", "FAILED, 502", "REJECTED, 503", "THROTTLED, 429", "UNKNOWN, 202"})
     void eachOutcomeMapsToItsStatus(ChargeOutcome outcome, int expectedStatus) throws Exception {
         String reference = outcome == ChargeOutcome.APPROVED || outcome == ChargeOutcome.DECLINED ? "ref-1" : null;
         when(chargeService.charge(KEY, 1_000)).thenReturn(charge(outcome, reference, false));
@@ -61,6 +61,27 @@ class ChargeControllerTest {
                 .andExpect(jsonPath("$.provider").value("provider-a"))
                 .andExpect(jsonPath("$.reference").value("ref-1"))
                 .andExpect(jsonPath("$.latencyMs").value(80));
+    }
+
+    // A throttled charge is 429 with Retry-After in whole seconds, rounded up so the client doesn't come back too early
+    @Test
+    void throttledChargeTellsTheClientWhenToComeBack() throws Exception {
+        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.THROTTLED, null, false));
+        when(chargeService.retryAfter()).thenReturn(Duration.ofMillis(1_200));
+
+        // The Retry-After header is in whole seconds, so round up: telling the client to come back too early just gets another 429
+        mvc.perform(postCharge(KEY, 1_000))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "2"));
+    }
+
+    // Other outcomes carry no Retry-After
+    @Test
+    void onlyThrottledChargesHaveRetryAfter() throws Exception {
+        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", false));
+
+        // The Retry-After header is only for throttled charges, so the client doesn't wait unnecessarily
+        mvc.perform(postCharge(KEY, 1_000)).andExpect(header().doesNotExist("Retry-After"));
     }
 
     // Bad input is refused with 400 problem+json before the service is ever called
