@@ -161,10 +161,10 @@ public class ChargeService {
     }
 
     // Asks the provider that got the request what happened, and updates what we remember once the answer is final
-    private Attempt resolve(String key, Attempt attempt) {
+    private Attempt resolve(ChargeKey id, Attempt attempt) {
         
         // 1. Ask the provider what happened to the request with this key, which may still be running or may have finished
-        ChargeResult actual = attempt.provider().lookup(key).orElse(NEVER_ARRIVED);
+        ChargeResult actual = attempt.provider().lookup(id.forProvider()).orElse(NEVER_ARRIVED);
         Attempt known = attempt.withResult(actual);
 
         // The provider still doesn't know what happened, so we can't decide yet
@@ -174,9 +174,9 @@ public class ChargeService {
 
         // Conditional updates, so we never overwrite a newer attempt that another request stored meanwhile
         if (actual.outcome().nothingCharged()) {
-            attempts.remove(key, attempt);
+            attempts.remove(id, attempt);
         } else {
-            attempts.replace(key, attempt, known);
+            attempts.replace(id, attempt, known);
         }
 
         return known;
