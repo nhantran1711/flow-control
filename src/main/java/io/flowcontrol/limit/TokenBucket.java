@@ -1,5 +1,6 @@
 package io.flowcontrol.limit;
 
+import java.time.Duration;
 import java.util.function.LongSupplier;
 
 /** A rate limiter: tokens refill at a steady rate up to a burst size, and each request spends one or is refused. */
@@ -15,6 +16,11 @@ public class TokenBucket {
     // Uses the real clock; the bucket starts full, so a burst is allowed straight away
     public TokenBucket(double ratePerSecond, int burst) {
         this(ratePerSecond, burst, System::nanoTime);
+    }
+
+    // A limit of `perSecond` that allows a burst of 100 ms worth of requests
+    public static TokenBucket perSecond(int perSecond) {
+        return new TokenBucket(perSecond, Math.max(1, perSecond / 10));
     }
 
     // The clock (in nanoseconds) can be passed in, so tests can move time forward without sleeping
