@@ -55,8 +55,17 @@ public class ChargeService {
     }
 
 
+    // An idempotency key belongs to one merchant, so two merchants using "order-1" are two different charges
+    private record ChargeKey(String merchant, String key) {
+
+        // The key the provider sees: unique per merchant, and the same every time; the length prefix makes it unambiguous
+        String forProvider() {
+            return merchant.length() + ":" + merchant + ":" + key;
+        }
+    }
+
     // Every key seen so far; in memory for now, so it's lost on restart (Redis in week 6)
-    private final Map<String, Attempt> attempts = new ConcurrentHashMap<>();
+    private final Map<ChargeKey, Attempt> attempts = new ConcurrentHashMap<>();
 
     private final Router router;
     private final Duration timeout;
