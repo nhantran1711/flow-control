@@ -13,6 +13,7 @@ flowcontrol:
   timeout: 250ms        # how long a caller waits for a provider's answer before it becomes UNKNOWN
   max-queue-wait: 200ms # how long a request may wait in a provider's line for a free worker
   decline-rate: 0.02    # share of charges the customer's bank declines
+  global-limit-per-second: 1000 # new charges the whole API accepts; over it → 429 THROTTLED (the providers' total capacity)
   providers:
     - id: provider-a
       capacity-per-second: 500
