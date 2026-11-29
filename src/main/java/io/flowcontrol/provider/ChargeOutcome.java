@@ -15,7 +15,7 @@ public enum ChargeOutcome {
     /** The provider was too busy to take the request, so nothing was charged. Retry later, slower. */
     REJECTED,
 
-    /** he provider never answered, so the caller doesn't know what happened. Safe to retry later.
+    /** The provider never answered, so the caller doesn't know what happened. Safe to retry later. */
     UNKNOWN;
 
     /** True if the customer was definitely not charged. */
