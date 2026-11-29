@@ -1,0 +1,134 @@
+package io.flowcontrol.api;
+
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import io.flowcontrol.engine.ChargeService;
+import io.flowcontrol.engine.ChargeService.Charge;
+import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
+import io.flowcontrol.provider.ChargeOutcome;
+import java.time.Duration;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+@WebMvcTest(ChargeController.class)
+class ChargeControllerTest {
+
+    private static final String KEY = "key-1";
+
+    @Autowired
+    private MockMvc mvc;
+
+    @MockitoBean
+    private ChargeService chargeService;
+
+    // Each outcome gets the status that tells the client what to do next, and the outcome in the body
+    @ParameterizedTest
+    @CsvSource({"APPROVED, 201", "DECLINED, 402", "FAILED, 502", "REJECTED, 503", "UNKNOWN, 202"})
+    void eachOutcomeMapsToItsStatus(ChargeOutcome outcome, int expectedStatus) throws Exception {
+        String reference = outcome == ChargeOutcome.APPROVED || outcome == ChargeOutcome.DECLINED ? "ref-1" : null;
+        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(outcome, reference, false));
+
+        mvc.perform(postCharge(KEY, 1_000))
+                .andExpect(status().is(expectedStatus))
+                .andExpect(jsonPath("$.outcome").value(outcome.name()));
+    }
+
+    // The body carries the provider, reference and latency, and the header says whether it's a replay
+    @Test
+    void replayIsFlaggedInTheHeaderAndBodyHasTheDetails() throws Exception {
+        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", true));
+
+        mvc.perform(postCharge(KEY, 1_000))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Idempotent-Replayed", "true"))
+                .andExpect(jsonPath("$.provider").value("provider-a"))
+                .andExpect(jsonPath("$.reference").value("ref-1"))
+                .andExpect(jsonPath("$.latencyMs").value(80));
+    }
+
+    // Bad input is refused with 400 problem+json before the service is ever called
+    @Test
+    void badRequestsAreRefusedBeforeCharging() throws Exception {
+        mvc.perform(postCharge(" ", 1_000)).andExpect(status().isBadRequest())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+        mvc.perform(postCharge("k".repeat(256), 1_000)).andExpect(status().isBadRequest());
+        mvc.perform(postCharge(KEY, 0)).andExpect(status().isBadRequest());
+        mvc.perform(post("/charges").contentType(MediaType.APPLICATION_JSON).content("{\"amountCents\": 1000}"))
+                .andExpect(status().isBadRequest()); // no Idempotency-Key header
+        mvc.perform(post("/charges").header("Idempotency-Key", KEY).contentType(MediaType.APPLICATION_JSON).content("{oops"))
+                .andExpect(status().isBadRequest()); // not JSON
+
+        verifyNoInteractions(chargeService);
+    }
+
+    // A key that's busy is 409, so the client retries shortly; the reason is in the problem detail
+    @Test
+    void keyInProgressIs409() throws Exception {
+        when(chargeService.charge(anyString(), anyLong())).thenThrow(
+                new IdempotencyConflict(IdempotencyConflict.Reason.IN_PROGRESS, "still in progress"));
+
+        mvc.perform(postCharge(KEY, 1_000))
+                .andExpect(status().isConflict())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.detail").value("still in progress"));
+    }
+
+    // A key reused for another amount is a client bug, 422, so the client must not just retry
+    @Test
+    void keyReusedForDifferentRequestIs422() throws Exception {
+        when(chargeService.charge(anyString(), anyLong())).thenThrow(
+                new IdempotencyConflict(IdempotencyConflict.Reason.DIFFERENT_REQUEST, "different amount"));
+
+        mvc.perform(postCharge(KEY, 1_000))
+                .andExpect(status().isUnprocessableContent())
+                .andExpect(jsonPath("$.detail").value("different amount"));
+    }
+
+    // GET answers 200 with what's known about a key, even when that's still UNKNOWN
+    @Test
+    void statusOfKnownKeyIs200() throws Exception {
+        when(chargeService.status(KEY)).thenReturn(Optional.of(charge(ChargeOutcome.UNKNOWN, null, true)));
+
+        mvc.perform(get("/charges/{key}", KEY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outcome").value("UNKNOWN"));
+    }
+
+    // GET for a key that was never used is 404
+    @Test
+    void statusOfUnknownKeyIs404() throws Exception {
+        when(chargeService.status("nope")).thenReturn(Optional.empty());
+
+        mvc.perform(get("/charges/{key}", "nope"))
+                .andExpect(status().isNotFound())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+    }
+
+    private static MockHttpServletRequestBuilder postCharge(String key, long amountCents) {
+        return post("/charges")
+                .header("Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"amountCents\": " + amountCents + "}");
+    }
+
+    private static Charge charge(ChargeOutcome outcome, String reference, boolean replayed) {
+        return new Charge(outcome, "provider-a", reference, Duration.ofMillis(80), replayed);
+    }
+}
