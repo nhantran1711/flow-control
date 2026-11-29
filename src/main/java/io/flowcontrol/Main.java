@@ -76,7 +76,7 @@ public class Main {
         // The provider's gate limits how many requests it works on at once, and how long a request may wait for a free worker
         CapacityGate gate = new CapacityGate(workers, maxQueued, MAX_QUEUE_WAIT);
 
-        
+
         return new SimulatedProvider(id, meanLatency, failureRate, DECLINE_RATE, gate);
     }
 
@@ -152,8 +152,6 @@ public class Main {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
-
-        // Count what the caller saw, and collect the latencies of charges that were answered in time                         
         for (ChargeResult result : results) {
             counts.merge(result.outcome(), 1, Integer::sum);
 
@@ -166,7 +164,6 @@ public class Main {
         // Percentiles need the latencies in order
         answered.sort(null);
 
-        // Print what the caller saw, then compare it with what the provider actually charged
         int total = results.size();
         long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
         System.out.printf("  %-11s %,7d %8.1f%% %7.1f%% %7s %7s  %,d%n",
