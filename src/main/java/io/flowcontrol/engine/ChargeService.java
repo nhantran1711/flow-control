@@ -135,7 +135,7 @@ public class ChargeService {
     }
 
     // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
-    private Charge retry(String key, Attempt existing, long amountCents) throws InterruptedException {
+    private Charge retry(String merchant, String key, Attempt existing, long amountCents) throws InterruptedException {
 
         // The first request was for a different amount, so this one can't be the same payment
         if (existing.amountCents() != amountCents) {
@@ -154,7 +154,7 @@ public class ChargeService {
 
         // The provider confirms nothing was charged, and resolve() freed the key, so this retry can charge for real
         if (known.result().outcome().nothingCharged()) {
-            return charge(key, amountCents);
+            return charge(merchant, key, amountCents);
         }
 
         return toCharge(known, true);
