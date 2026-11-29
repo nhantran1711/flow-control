@@ -103,35 +103,24 @@ public class Main {
 
         // Print what the caller saw, then compare it with what the provider actually charged
         int total = results.size();
-        System.out.printf("Load of %,d req/s for %d s, timeout %d ms (%s): %,d charges%n",
-                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), provider.getId(), total);
-        System.out.println("  Caller saw: " + counts);
-        System.out.printf("  Rejected %.1f%%, timed out (UNKNOWN) %.1f%%%n",
+        long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
+        System.out.printf("  %-11s %,7d %8.1f%% %7.1f%% %7s %7s  %,d%n",
+                name, total,
                 percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
-                percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total));
-
-        // Print the latency percentiles of the charges answered in time
-        if (!answered.isEmpty()) {
-            System.out.printf("  Answered latency: P50 %d ms, P95 %d ms, P99 %d ms, max %d ms%n", percentileMillis(answered, 0.50), 
-                percentileMillis(answered, 0.95),
-                percentileMillis(answered, 0.99), percentileMillis(answered, 1.00));
-        }
-
-        // The point of this step: the provider charged more customers than the caller knows about
-        long callerApproved = counts.getOrDefault(ChargeOutcome.APPROVED, 0);
-        long ledgerApproved = provider.countInLedger(ChargeOutcome.APPROVED);
-        System.out.printf("  Approved: caller knows of %,d, provider ledger has %,d -> %,d charged without the caller knowing%n",
-                callerApproved, ledgerApproved, ledgerApproved - callerApproved);
+                percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
+                percentile(answered, 0.50), percentile(answered, 0.99),
+                hidden);
     }
 
     private static double percent(long part, long whole) {
-        return 100.0 * part / whole;
+        return whole == 0 ? 0 : 100.0 * part / whole;
     }
 
-    // Nearest-rank percentile of sorted latencies, in milliseconds
-    private static long percentileMillis(List<Duration> sorted, double p) {
+    // Nearest-rank percentile of sorted latencies, as text such as "75 ms", or "-" if there are none
+    private static String percentile(List<Duration> sorted, double p) {
+        if (sorted.isEmpty()) return "-";
         int rank = (int) Math.ceil(p * sorted.size()); // 1-based position in the sorted list
 
-        return sorted.get(Math.max(rank, 1) - 1).toMillis();
+        return sorted.get(Math.max(rank, 1) - 1).toMillis() + " ms";
     }
 }
