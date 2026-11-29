@@ -91,7 +91,10 @@ public class SimulatedProvider implements AutoCloseable {
 
     // How many charges with this outcome are in the provider's own books
     public long countInLedger(ChargeOutcome outcome) {
-        return ledger.values().stream().filter(recorded -> recorded == outcome).count();
+        return calls.values().stream()
+                .filter(call -> call.state() == Future.State.SUCCESS)
+                .filter(call -> call.resultNow().outcome() == outcome)
+                .count();
     }
 
     // Waits for any work still in progress (including calls the caller gave up on), then shuts down
