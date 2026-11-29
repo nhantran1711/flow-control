@@ -51,5 +51,6 @@ public class TokenBucket {
     private void refill() {
         long now = clock.getAsLong();
         tokens = Math.min(burst, tokens + (now - lastRefill) * tokensPerNano);
+        lastRefill = now;
     }
 }
