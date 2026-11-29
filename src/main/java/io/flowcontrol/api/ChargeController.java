@@ -4,6 +4,8 @@ import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
 import io.flowcontrol.provider.ChargeOutcome;
+import java.time.Duration;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -67,6 +69,10 @@ public class ChargeController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no charge with key " + key));
     }
 
+    private static long ceilSeconds(Duration duration) {
+        return (duration.toNanos() + 999_999_999) / 1_000_000_000;
+    }
+
     private static ChargeResponse toResponse(Charge charge) {
         return new ChargeResponse(charge.outcome(), charge.provider(), charge.reference(), charge.latency().toMillis());
     }
@@ -89,6 +95,7 @@ public class ChargeController {
             case DECLINED -> HttpStatus.PAYMENT_REQUIRED;     // 402: final, don't retry
             case FAILED -> HttpStatus.BAD_GATEWAY;            // 502: the provider broke, nothing charged, safe to retry
             case REJECTED -> HttpStatus.SERVICE_UNAVAILABLE;  // 503: too busy, nothing charged, retry later
+            case THROTTLED -> HttpStatus.TOO_MANY_REQUESTS;   // 429: over our limit, nothing charged, retry after Retry-After
             case UNKNOWN -> HttpStatus.ACCEPTED;              // 202: may still go through, don't treat as failed
         };
     }
