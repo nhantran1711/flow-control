@@ -93,15 +93,16 @@ public class Main {
         }
 
         // Percentiles need the latencies in order
-        long[] sorted = Arrays.copyOf(servedNanos, served);
-        Arrays.sort(sorted);
+        answered.sort(null);
 
-        int rejected = counts.getOrDefault(ChargeOutcome.REJECTED, 0);
-        System.out.printf("Load of %,d req/s for %d s (%s): %,d charges%n",
-                ratePerSecond, duration.toSeconds(), provider.getId(), futures.size());
-        System.out.println("  Outcomes: " + counts);
-        System.out.printf("  Rejected %.1f%%, served about %d req/s%n",
-                100.0 * rejected / futures.size(), served / duration.toSeconds());
+        // Print what the caller saw, then compare it with what the provider actually charged
+        int total = results.size();
+        System.out.printf("Load of %,d req/s for %d s, timeout %d ms (%s): %,d charges%n",
+                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), provider.getId(), total);
+        System.out.println("  Caller saw: " + counts);
+        System.out.printf("  Rejected %.1f%%, timed out (UNKNOWN) %.1f%%%n",
+                percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
+                percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total));
 
         // Print the latency percentiles of the charges answered in time
         if (!answered.isEmpty()) {
