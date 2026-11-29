@@ -4,6 +4,7 @@ import io.flowcontrol.provider.CapacityGate;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.SimulatedProvider;
+import io.flowcontrol.routing.Router;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -18,13 +19,26 @@ public class Main {
     // How long the caller waits for a provider's answer before giving up
     private static final Duration TIMEOUT = Duration.ofMillis(250);
 
+    // How long a request may wait in a provider's line for a free worker
+    private static final Duration MAX_QUEUE_WAIT = Duration.ofMillis(200);
+
+    // Every provider declines 2% of charges (the customer's bank says no)
+    private static final double DECLINE_RATE = 0.02;
+
+
+
+
+
     
-    
-    
+    // One charge's result, and which provider it was sent to
+    private record Routed(SimulatedProvider provider, ChargeResult result) {}
+
+
+
     public static void main(String[] args) throws Exception {
 
-        // Provider A can handle about 500 req/s. Send it a load well under that, then 4x over it.
-        runLoad(400, Duration.ofSeconds(5));
+        // Together the providers can handle 1,000 req/s. 900 req/s should fit, 2,000 req/s can't.
+        runLoad(900, Duration.ofSeconds(5));
         runLoad(2_000, Duration.ofSeconds(5));
     }
 
