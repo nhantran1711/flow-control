@@ -30,6 +30,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 @WebMvcTest(ChargeController.class)
 class ChargeControllerTest {
 
+    private static final String MERCHANT = "merchant-1";
     private static final String KEY = "key-1";
 
     @Autowired
@@ -43,7 +44,7 @@ class ChargeControllerTest {
     @CsvSource({"APPROVED, 201", "DECLINED, 402", "FAILED, 502", "REJECTED, 503", "THROTTLED, 429", "UNKNOWN, 202"})
     void eachOutcomeMapsToItsStatus(ChargeOutcome outcome, int expectedStatus) throws Exception {
         String reference = outcome == ChargeOutcome.APPROVED || outcome == ChargeOutcome.DECLINED ? "ref-1" : null;
-        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(outcome, reference, false));
+        when(chargeService.charge(MERCHANT, KEY, 1_000)).thenReturn(charge(outcome, reference, false));
 
         mvc.perform(postCharge(KEY, 1_000))
                 .andExpect(status().is(expectedStatus))
@@ -53,7 +54,7 @@ class ChargeControllerTest {
     // The body carries the provider, reference and latency, and the header says whether it's a replay
     @Test
     void replayIsFlaggedInTheHeaderAndBodyHasTheDetails() throws Exception {
-        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", true));
+        when(chargeService.charge(MERCHANT, KEY, 1_000)).thenReturn(charge(ChargeOutcome.APPROVED, "ref-1", true));
 
         mvc.perform(postCharge(KEY, 1_000))
                 .andExpect(status().isCreated())
@@ -66,8 +67,8 @@ class ChargeControllerTest {
     // A throttled charge is 429 with Retry-After in whole seconds, rounded up so the client doesn't come back too early
     @Test
     void throttledChargeTellsTheClientWhenToComeBack() throws Exception {
-        when(chargeService.charge(KEY, 1_000)).thenReturn(charge(ChargeOutcome.THROTTLED, null, false));
-        when(chargeService.retryAfter()).thenReturn(Duration.ofMillis(1_200));
+        when(chargeService.charge(MERCHANT, KEY, 1_000)).thenReturn(charge(ChargeOutcome.THROTTLED, null, false));
+        when(chargeService.retryAfter(MERCHANT)).thenReturn(Duration.ofMillis(1_200));
 
         // The Retry-After header is in whole seconds, so round up: telling the client to come back too early just gets another 429
         mvc.perform(postCharge(KEY, 1_000))
