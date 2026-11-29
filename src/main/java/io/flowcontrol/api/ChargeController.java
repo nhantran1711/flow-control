@@ -47,15 +47,24 @@ public class ChargeController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "amountCents must be positive");
         }
 
-        // Pick a provider through the router, then charge it. The provider may be busy or slow, so the caller may give up before it answers.
-        SimulatedProvider provider = router.pick();
-        ChargeResult result = provider.charge(request.amountCents(), timeout);
+        // The service routes and charges, or replays the stored result if this key was seen before
+        Charge charge = chargeService.charge(key, request.amountCents());
 
-        // The HTTP status tells the client what to do next; no default, so a new outcome won't compile until it's mapped
-        ChargeResponse body = new ChargeResponse(result.outcome(), provider.getId(), result.reference(), result.latency().toMillis());
+        ChargeResponse body = new ChargeResponse(charge.outcome(), charge.provider(), charge.reference(), charge.latency().toMillis());
+        return ResponseEntity.status(statusFor(charge.outcome()))
+                .header("Idempotent-Replayed", String.valueOf(charge.replayed()))
+                .body(body);
+    }
+
+    // A key that's busy is a timing problem (409, retry later); a key reused for another request is a client bug (422)
+    @ExceptionHandler
+    ProblemDetail onIdempotencyConflict(IdempotencyConflict e) {
+        HttpStatus status = switch (e.reason()) {
+            case IN_PROGRESS -> HttpStatus.CONFLICT;
+            case DIFFERENT_REQUEST -> HttpStatus.UNPROCESSABLE_CONTENT;
+        };
         
-        
-        return ResponseEntity.status(statusFor(result.outcome())).body(body);
+        return ProblemDetail.forStatusAndDetail(status, e.getMessage());
     }
 
     // The HTTP status tells the client what to do next; no default, so a new outcome won't compile until it's mapped
