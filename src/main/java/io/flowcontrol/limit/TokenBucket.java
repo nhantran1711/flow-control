@@ -47,6 +47,13 @@ public class TokenBucket {
         return true;
     }
 
+    // How long until a token is available: zero if one is there now; used for HTTP Retry-After
+    public synchronized Duration timeUntilNextToken() {
+        refill();
+        
+        return tokens >= 1 ? Duration.ZERO : Duration.ofNanos((long) Math.ceil((1 - tokens) / tokensPerNano));
+    }
+
     // Lazy refill: no background timer, just add what accrued since last time, capped at the burst size
     private void refill() {
         long now = clock.getAsLong();
