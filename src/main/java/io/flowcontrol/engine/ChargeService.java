@@ -8,17 +8,19 @@ import io.flowcontrol.routing.Router;
 import java.io.Serial;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Service;
 
-/** Charges through the router, at most once per idempotency key. */
+/** Charges through the router, at most once per idempotency key, and resolves UNKNOWN charges by asking the provider. */
 @Service
 public class ChargeService {
 
     /** The answer to a charge request; `replayed` means it's the stored result of an earlier request with the same key. */
     public record Charge(ChargeOutcome outcome, String provider, String reference, Duration latency, boolean replayed) {}
-
-
+        
+    // Stands in for a provider's answer when it has no record of the key: the request never arrived, so nothing was charged
+    private static final ChargeResult NEVER_ARRIVED = new ChargeResult(ChargeOutcome.FAILED, null, Duration.ZERO);
 
     /** Thrown when a key can't be used right now, or was already used for a different request. */
     public static class IdempotencyConflict extends RuntimeException {
@@ -42,8 +44,16 @@ public class ChargeService {
         }
     }
 
-    // What we remember about one key: the request, and its result once there is one (null while in progress)
-    private record Attempt(long amountCents, String provider, ChargeResult result) {}
+    // What we remember about one key: the request, where it was sent, and its result (null while in progress)
+    private record Attempt(long amountCents, SimulatedProvider provider, ChargeResult result) {
+
+        Attempt withResult(ChargeResult newResult) {
+            return new Attempt(amountCents, provider, newResult);
+        }
+    }
+
+    // Stands in for a provider's answer when it has no record of the key: the request never arrived, so nothing was charged
+    private static final ChargeResult NEVER_ARRIVED = new ChargeResult(ChargeOutcome.FAILED, null, Duration.ZERO);
 
     // Every key seen so far; in memory for now, so it's lost on restart (Redis in week 6)
     private final Map<String, Attempt> attempts = new ConcurrentHashMap<>();
