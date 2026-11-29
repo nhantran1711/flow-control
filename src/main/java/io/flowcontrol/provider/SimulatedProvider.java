@@ -22,7 +22,7 @@ import java.util.concurrent.TimeoutException;
  * remembers every request by its idempotency key, and can be asked what happened to one.
  * Close it to wait for leftover work.
  */
-public class SimulatedProvider implements AutoCloseable {
+public class SimulatedProvider implements Provider {
 
     // How spread out the latencies are. Bigger means a longer tail of slow requests
     private static final double LATENCY_SPREAD = 0.35;
@@ -63,6 +63,7 @@ public class SimulatedProvider implements AutoCloseable {
     }
 
     // The caller's side of a charge. Returns the outcome, a reference if it was recorded, and how long it took.
+    @Override
     public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
 
         long start = System.nanoTime();
@@ -87,6 +88,7 @@ public class SimulatedProvider implements AutoCloseable {
     }
 
     // What happened to the request with this key: empty if it never arrived, UNKNOWN while it's still running
+    @Override
     public Optional<ChargeResult> lookup(String idempotencyKey) {
         
         // 1. Look up the call by its idempotency key
@@ -168,6 +170,7 @@ public class SimulatedProvider implements AutoCloseable {
 
     // GETTERS
 
+    @Override
     public String getId() {
         return this.id;
     }
