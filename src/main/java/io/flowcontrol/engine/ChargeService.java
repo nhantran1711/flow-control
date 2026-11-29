@@ -52,8 +52,6 @@ public class ChargeService {
         }
     }
 
-    // Stands in for a provider's answer when it has no record of the key: the request never arrived, so nothing was charged
-    private static final ChargeResult NEVER_ARRIVED = new ChargeResult(ChargeOutcome.FAILED, null, Duration.ZERO);
 
     // Every key seen so far; in memory for now, so it's lost on restart (Redis in week 6)
     private final Map<String, Attempt> attempts = new ConcurrentHashMap<>();
@@ -80,7 +78,6 @@ public class ChargeService {
 
         // 3. We own the key: charge
         ChargeResult result;
-
         try {
             result = provider.charge(key, amountCents, timeout);
         } catch (InterruptedException | RuntimeException e) {
