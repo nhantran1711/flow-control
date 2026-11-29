@@ -25,7 +25,7 @@ public interface Provider extends AutoCloseable {
 
     // Limits this provider to a rate, allowing a burst of 100 ms worth of requests
     default Provider limitedTo(int perSecond) {
-        return limitedBy(new TokenBucket(perSecond, Math.max(1, perSecond / 10)));
+        return limitedBy(TokenBucket.perSecond(perSecond));
     }
 
     /** A decorator: same interface, but checks the bucket first; a refused charge is REJECTED and charged nothing. */
