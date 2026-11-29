@@ -17,39 +17,53 @@ public class SimulatedProvider {
     private final String id;
     private final Duration meanLatency;
     private final double failureRate;
-    private final double declineRate; 
+    private final double declineRate;
+    private final CapacityGate gate;
 
-    public SimulatedProvider(String id, Duration meanLatency, double failureRate, double declineRate) {
+    public SimulatedProvider(String id, Duration meanLatency, double failureRate, double declineRate,
+                             CapacityGate gate) {
         this.id = id;
         this.meanLatency = meanLatency;
         this.failureRate = failureRate;
         this.declineRate = declineRate;
+        this.gate = gate;
     }
 
-    // Pretends to charge a card. Returns a ChargeResult with the outcome and how long it took
+    // Pretends to charge a card. Returns a ChargeResult with the outcome and how long it took,
+    // including any time spent waiting for a free worker
     public ChargeResult charge(long amountCents) throws InterruptedException {
 
         long start = System.nanoTime();
         ThreadLocalRandom random = ThreadLocalRandom.current();
 
-        // 1. Pretend to do the work
-        Thread.sleep(randomLatency(random));
-
-        // 2. Roll the dice for what happened.
-        Duration took = Duration.ofNanos(System.nanoTime() - start);
-        double roll = random.nextDouble(); // uniform between 0.0 and 1.0
-
-        // 3. Return the result
-        if (roll < failureRate) {
-            return new ChargeResult(ChargeOutcome.FAILED, null, took);
+        // 1. Wait for a free worker, or get turned away
+        if (!gate.enter()) {
+            return new ChargeResult(ChargeOutcome.REJECTED, null, Duration.ofNanos(System.nanoTime() - start));
         }
 
-        // 4. If it didn't fail, it either declined or approved
-        String reference = id + "_" + UUID.randomUUID();
-        if (roll < failureRate + declineRate) {
-            return new ChargeResult(ChargeOutcome.DECLINED, reference, took);
+        try {
+            // 2. Pretend to do the work
+            Thread.sleep(randomLatency(random));
+
+            // 3. Roll the dice for what happened.
+            Duration took = Duration.ofNanos(System.nanoTime() - start);
+            double roll = random.nextDouble(); // uniform between 0.0 and 1.0
+
+            // 4. Return the result
+            if (roll < failureRate) {
+                return new ChargeResult(ChargeOutcome.FAILED, null, took);
+            }
+
+            // 5. If it didn't fail, it either declined or approved
+            String reference = id + "_" + UUID.randomUUID();
+            if (roll < failureRate + declineRate) {
+                return new ChargeResult(ChargeOutcome.DECLINED, reference, took);
+            }
+            return new ChargeResult(ChargeOutcome.APPROVED, reference, took);
+        } finally {
+            // Always give the worker back, even if the sleep was interrupted
+            gate.leave();
         }
-        return new ChargeResult(ChargeOutcome.APPROVED, reference, took);
     }
 
     // Returns a random latency based on a log-normal distribution with the given mean and spread
