@@ -42,7 +42,14 @@ public class ChargeController {
     }
 
     @PostMapping
-    public ResponseEntity<ChargeResponse> charge(@RequestBody ChargeRequest request) throws InterruptedException {
+    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
+        
+        // Validate the request before doing any work, so the caller gets a fast answer for bad requests
+        if (key.isBlank() || key.length() > MAX_KEY_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Idempotency-Key must be 1-" + MAX_KEY_LENGTH + " characters");
+        }
+
+        // Validate the request before doing any work, so the caller gets a fast answer for bad requests
         if (request.amountCents() <= 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "amountCents must be positive");
         }
