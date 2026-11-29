@@ -28,7 +28,7 @@ public interface Router {
         }
 
         // Immutable copy of the list, so it's safe to share between threads
-        List<SimulatedProvider> turns = List.copyOf(providers); // immutable, so it's safe to share between threads
+        List<Provider> turns = List.copyOf(providers); // immutable, so it's safe to share between threads
         AtomicLong next = new AtomicLong();                     // atomic, so two threads never get the same turn
 
         return () -> turns.get((int) (next.getAndIncrement() % turns.size()));
