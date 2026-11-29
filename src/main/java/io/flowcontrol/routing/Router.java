@@ -1,6 +1,6 @@
 package io.flowcontrol.routing;
 
-import io.flowcontrol.provider.SimulatedProvider;
+import io.flowcontrol.provider.Provider;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -14,13 +14,13 @@ import java.util.concurrent.atomic.AtomicLong;
 public interface Router {
 
     /** Picks the provider for the next charge. */
-    SimulatedProvider pick();
+    Provider pick();
 
     /**
      * Takes turns: A, B, C, A, B, C... Every provider gets an equal share,
      * however big or busy it is.
      */
-    static Router roundRobin(List<SimulatedProvider> providers) {
+    static Router roundRobin(List<? extends Provider> providers) {
 
         // If providers is empty
         if (providers.isEmpty()) {
