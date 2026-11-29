@@ -80,6 +80,15 @@ public class ChargeController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "no charge with key " + key));
     }
 
+    // Headers that identify things must be 1-255 characters; anything else is a client bug (400)
+    private static void requireHeader(String name, String value) {
+        
+        // Validate the header before using it, so a bad request is refused fast and never reaches the service
+        if (value.isBlank() || value.length() > MAX_KEY_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, name + " must be 1-" + MAX_KEY_LENGTH + " characters");
+        }
+    }
+
     private static long ceilSeconds(Duration duration) {
         return (duration.toNanos() + 999_999_999) / 1_000_000_000;
     }
