@@ -135,26 +135,26 @@ public class ChargeService {
     }
 
     // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
-    private Charge retry(String merchant, String key, Attempt existing, long amountCents) throws InterruptedException {
+    private Charge retry(ChargeKey id, Attempt existing, long amountCents) throws InterruptedException {
 
         // The first request was for a different amount, so this one can't be the same payment
         if (existing.amountCents() != amountCents) {
             throw new IdempotencyConflict(IdempotencyConflict.Reason.DIFFERENT_REQUEST,
-                    "key " + key + " was already used for a charge of " + existing.amountCents() + " cents");
+                    "key " + id.key() + " was already used for a charge of " + existing.amountCents() + " cents");
         }
 
         // The first request is still waiting for its answer, so this one can't be satisfied yet
         if (existing.result() == null) {
             throw new IdempotencyConflict(IdempotencyConflict.Reason.IN_PROGRESS,
-                    "a charge with key " + key + " is still in progress");
+                    "a charge with key " + id.key() + " is still in progress");
         }
 
         // The first request ended UNKNOWN: ask the same provider what really happened before deciding anything
-        Attempt known = existing.result().outcome() == ChargeOutcome.UNKNOWN ? resolve(key, existing) : existing;
+        Attempt known = existing.result().outcome() == ChargeOutcome.UNKNOWN ? resolve(id, existing) : existing;
 
         // The provider confirms nothing was charged, and resolve() freed the key, so this retry can charge for real
         if (known.result().outcome().nothingCharged()) {
-            return charge(merchant, key, amountCents);
+            return charge(id.merchant(), id.key(), amountCents);
         }
 
         return toCharge(known, true);
