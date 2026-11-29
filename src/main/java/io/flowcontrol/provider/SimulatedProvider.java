@@ -1,15 +1,26 @@
 package io.flowcontrol.provider;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * A fake payment provider. 
- * It takes roughly {@code meanLatency} to answer, 
+ * A fake payment provider.
+ * It takes roughly {@code meanLatency} to answer,
  * fails some requests, and declines some charges.
+ *
+ * Like a real remote provider, it keeps working on a request after the caller stops waiting,
+ * and records every charge in its own ledger. Close it to wait for that leftover work.
  */
-public class SimulatedProvider {
+public class SimulatedProvider implements AutoCloseable {
 
     // How spread out the latencies are. Bigger means a longer tail of slow requests
     private static final double LATENCY_SPREAD = 0.35;
@@ -20,6 +31,17 @@ public class SimulatedProvider {
     private final double declineRate;
     private final CapacityGate gate;
 
+
+
+
+    // The provider's own record of what happened to each charge it processed
+    private final Map<String, ChargeOutcome> ledger = new ConcurrentHashMap<>();
+
+    // The provider's side of each call runs here, so a caller giving up doesn't stop the work
+    private final ExecutorService server = Executors.newVirtualThreadPerTaskExecutor();
+
+
+
     public SimulatedProvider(String id, Duration meanLatency, double failureRate, double declineRate,
                              CapacityGate gate) {
         this.id = id;
@@ -29,9 +51,39 @@ public class SimulatedProvider {
         this.gate = gate;
     }
 
-    // Pretends to charge a card. Returns a ChargeResult with the outcome and how long it took,
+    // The caller's side of a charge. Returns the outcome, a reference if it was recorded, and how long it took.
+    public ChargeResult charge(long amountCents, Duration timeout) throws InterruptedException {
+
+        long start = System.nanoTime();
+
+        // 1. "Send the request": from here on the provider works on it whatever the caller does
+        Future<ChargeResult> call = server.submit(() -> process(amountCents));
+
+        // 2. Wait for the answer, but only up to the timeout
+        try {
+            return call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            // Deliberately no call.cancel(): a request that has been sent can't be taken back
+            return new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ofNanos(System.nanoTime() - start));
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("provider " + id + " crashed", e.getCause());
+        }
+    }
+
+    // How many charges with this outcome are in the provider's own books
+    public long countInLedger(ChargeOutcome outcome) {
+        return ledger.values().stream().filter(recorded -> recorded == outcome).count();
+    }
+
+    // Waits for any work still in progress (including calls the caller gave up on), then shuts down
+    @Override
+    public void close() {
+        server.close();
+    }
+
+    // The provider's side of one charge. Returns the outcome and how long it took,
     // including any time spent waiting for a free worker
-    public ChargeResult charge(long amountCents) throws InterruptedException {
+    private ChargeResult process(long amountCents) throws InterruptedException {
 
         long start = System.nanoTime();
         ThreadLocalRandom random = ThreadLocalRandom.current();
@@ -56,10 +108,9 @@ public class SimulatedProvider {
 
             // 5. If it didn't fail, it either declined or approved
             String reference = id + "_" + UUID.randomUUID();
-            if (roll < failureRate + declineRate) {
-                return new ChargeResult(ChargeOutcome.DECLINED, reference, took);
-            }
-            return new ChargeResult(ChargeOutcome.APPROVED, reference, took);
+            ChargeOutcome outcome = roll < failureRate + declineRate ? ChargeOutcome.DECLINED : ChargeOutcome.APPROVED;
+            ledger.put(reference, outcome);
+            return new ChargeResult(outcome, reference, took);
         } finally {
             // Always give the worker back, even if the sleep was interrupted
             gate.leave();
@@ -70,7 +121,7 @@ public class SimulatedProvider {
     private Duration randomLatency(ThreadLocalRandom random) {
         double gaussian = random.nextGaussian(); // bell curve centred on 0
         double factor = Math.exp(LATENCY_SPREAD * gaussian - LATENCY_SPREAD * LATENCY_SPREAD / 2);
-        
+
         return Duration.ofNanos((long) (meanLatency.toNanos() * factor));
     }
 
