@@ -24,7 +24,7 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, List<ProviderSpec> providers) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
@@ -33,6 +33,9 @@ public class FlowControlConfig {
             // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
             if (globalLimitPerSecond < 1) {
                 throw new IllegalArgumentException("flowcontrol.global-limit-per-second must be at least 1");
+            }
+            if (merchantLimitPerSecond < 1) {
+                throw new IllegalArgumentException("flowcontrol.merchant-limit-per-second must be at least 1");
             }
 
             // Immutable copy of the list, so nobody can change the settings after startup
