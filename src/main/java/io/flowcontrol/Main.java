@@ -6,6 +6,7 @@ import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.SimulatedProvider;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -23,26 +24,36 @@ public class Main {
         // Create a simulated provider with a mean latency of 80ms, a 0.1% failure rate, and a 2% decline rate
         SimulatedProvider providerA = new SimulatedProvider("provider-a", Duration.ofMillis(80), 0.001, 0.02, gateA);
 
-        // A burst that fits in the workers, then one far bigger than workers + line
-        runBurst(providerA, 40);
-        runBurst(providerA, 300);
+        // Provider A can handle about 500 req/s. Send it a load well under that, then 4x over it.
+        runLoad(providerA, 400, Duration.ofSeconds(5));
+        runLoad(providerA, 2_000, Duration.ofSeconds(5));
     }
 
-    // Sends `charges` requests at the same moment and prints what happened to them
-    private static void runBurst(SimulatedProvider provider, int charges) throws Exception {
+    // Run a load test against a provider, sending requests at the given rate for the given duration.
+    private static void runLoad(SimulatedProvider provider, int ratePerSecond, Duration duration) throws Exception {
+        long totalCharges = ratePerSecond * duration.toSeconds();
         List<Future<ChargeResult>> futures = new ArrayList<>();
 
         // Use a virtual thread executor so that we can have many threads without using many OS threads
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            for (int i = 0; i < charges; i++) {
-                futures.add(executor.submit(() -> provider.charge(1_000))); // $10.00, in cents
-            }
-        }
+            long start = System.nanoTime();
 
-        // Tally outcomes, and the latency of the charges that got a worker
+            while (futures.size() < totalCharges) {
+                // How many charges should have started by now, if they arrived exactly on schedule
+                long elapsedNanos = System.nanoTime() - start;
+                long due = Math.min(totalCharges, elapsedNanos * ratePerSecond / 1_000_000_000L);
+
+                // Catch up to the schedule, then check again in about a millisecond
+                while (futures.size() < due) {
+                    futures.add(executor.submit(() -> provider.charge(1_000))); // $10.00, in cents
+                }
+                Thread.sleep(1);
+            }
+        } // closing the executor waits for every charge to finish
+
+        // Tally outcomes, and keep the latency of every charge that got a worker
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
-        Duration servedTotal = Duration.ZERO;
-        Duration servedMax = Duration.ZERO;
+        long[] servedNanos = new long[futures.size()];
         int served = 0;
 
         // Wait for all the charges to finish and tally the results
@@ -53,21 +64,33 @@ public class Main {
 
             // Only count the latency of charges that got a worker. Rejected charges never got a worker, so they don't count.
             if (result.outcome() != ChargeOutcome.REJECTED) {
-                served++;
-                servedTotal = servedTotal.plus(result.latency());
-                if (result.latency().compareTo(servedMax) > 0) {
-                    servedMax = result.latency();
-                }
+                servedNanos[served++] = result.latency().toNanos();
             }
         }
 
-        System.out.printf("Burst of %d charges (%s)%n", charges, provider.getId());
-        System.out.println("  Outcomes: " + counts);
+        // Percentiles need the latencies in order
+        long[] sorted = Arrays.copyOf(servedNanos, served);
+        Arrays.sort(sorted);
 
-        // Print the average and max latency of the charges that got a worker. Rejected charges never got a worker, so they don't count.
+        int rejected = counts.getOrDefault(ChargeOutcome.REJECTED, 0);
+        System.out.printf("Load of %,d req/s for %d s (%s): %,d charges%n",
+                ratePerSecond, duration.toSeconds(), provider.getId(), futures.size());
+        System.out.println("  Outcomes: " + counts);
+        System.out.printf("  Rejected %.1f%%, served about %d req/s%n",
+                100.0 * rejected / futures.size(), served / duration.toSeconds());
+
+        // Print the latency percentiles of the charges that got a worker
         if (served > 0) {
-            System.out.printf("  Served latency: average %d ms, max %d ms%n",
-                    servedTotal.dividedBy(served).toMillis(), servedMax.toMillis());
+            System.out.printf("  Served latency: P50 %d ms, P95 %d ms, P99 %d ms, max %d ms%n",
+                    percentileMillis(sorted, 0.50), percentileMillis(sorted, 0.95),
+                    percentileMillis(sorted, 0.99), percentileMillis(sorted, 1.00));
         }
+    }
+
+    // Convert a sorted array of latencies in nanoseconds to the given percentile in milliseconds
+    private static long percentileMillis(long[] sortedNanos, double p) {
+        int rank = (int) Math.ceil(p * sortedNanos.length); // 1-based position in the sorted list
+        
+        return Duration.ofNanos(sortedNanos[Math.max(rank, 1) - 1]).toMillis();
     }
 }
