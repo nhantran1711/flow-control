@@ -109,9 +109,9 @@ public class Main {
     }
 
     // Prints one row per provider plus a total, comparing what the caller saw with what was actually charged
-    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration duration, List<Routed> routed) {
-        System.out.printf("Load of %,d req/s for %d s, round robin, timeout %d ms: %,d charges%n",
-                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), routed.size());
+    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration duration, boolean limited, List<Routed> routed) {
+        System.out.printf("Load of %,d req/s for %d s, round robin, timeout %d ms, %s: %,d charges%n",
+                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), limited ? "LIMITED to capacity" : "no limits", routed.size());
         System.out.printf("  %-11s %7s %9s %8s %7s %7s  %s%n",
                 "provider", "sent", "rejected", "unknown", "P50", "P99", "charged without caller knowing");
 
@@ -120,7 +120,7 @@ public class Main {
         // Print one row per provider, then a total row
         for (SimulatedProvider provider : providers) {
             List<ChargeResult> results = routed.stream()
-                    .filter(r -> r.provider() == provider)
+                    .filter(r -> r.provider().getId().equals(provider.getId())) // by id, since the route may be a wrapper
                     .map(Routed::result)
                     .toList();
 
