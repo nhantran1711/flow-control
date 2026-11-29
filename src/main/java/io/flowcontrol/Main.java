@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -92,7 +93,7 @@ public class Main {
                 while (futures.size() < due) {
                     SimulatedProvider provider = router.pick();
                     futures.add(executor.submit(
-                            () -> new Routed(provider, provider.charge(1_000, TIMEOUT)))); // $10.00, in cents
+                            () -> new Routed(provider, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT)))); // a new payment, $10.00
                 }
                 Thread.sleep(1);
             }
