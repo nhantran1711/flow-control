@@ -28,16 +28,22 @@ public class Main {
         runLoad(2_000, Duration.ofSeconds(5));
     }
 
-    // Run a load test against a fresh provider A, so its ledger only holds this run's charges
+    // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
     private static void runLoad(int ratePerSecond, Duration duration) throws Exception {
-        SimulatedProvider provider = newProviderA();
+        List<SimulatedProvider> providers = newProviders();
+        Router router = Router.roundRobin(providers);
 
-        List<ChargeResult> results;
-        try (provider) {
-            results = sendLoad(provider, ratePerSecond, duration);
-        } // closing the provider waits for charges it was still doing after the caller gave up
+        List<Routed> routed;
 
-        printReport(provider, ratePerSecond, duration, results);
+        // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
+        try {
+            routed = sendLoad(router, ratePerSecond, duration);
+        } finally {
+            // Closing a provider waits for charges it was still doing after the caller gave up
+            providers.forEach(SimulatedProvider::close);
+        }
+
+        printReport(providers, ratePerSecond, duration, routed);
     }
 
     // The three providers from the scenario: capacity, mean latency and failure rate (1 - reliability)
