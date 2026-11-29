@@ -1,7 +1,9 @@
 package io.flowcontrol;
 
+import io.flowcontrol.FlowControlConfig.ProviderSpec;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
+import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
 import java.time.Duration;
@@ -24,6 +26,12 @@ public class Main {
 
     // Every provider declines 2% of charges (the customer's bank says no)
     private static final double DECLINE_RATE = 0.02;
+
+    // The three providers from the scenario: capacity, mean latency and failure rate (1 - reliability)
+    private static final List<ProviderSpec> SPECS = List.of(
+            new ProviderSpec("provider-a", 500, Duration.ofMillis(80), 0.001),   // 99.9% reliable
+            new ProviderSpec("provider-b", 300, Duration.ofMillis(120), 0.005),  // 99.5% reliable
+            new ProviderSpec("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
 
 
 
@@ -91,7 +99,7 @@ public class Main {
 
                 // Catch up to the schedule, then check again in about a millisecond
                 while (futures.size() < due) {
-                    SimulatedProvider provider = router.pick();
+                    Provider provider = router.pick();
                     futures.add(executor.submit(
                             () -> new Routed(provider, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT)))); // a new payment, $10.00
                 }
