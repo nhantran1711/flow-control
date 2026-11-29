@@ -24,6 +24,24 @@ public class Main {
     
     public static void main(String[] args) throws Exception {
 
+        // Provider A can handle about 500 req/s. Send it a load well under that, then 4x over it.
+        runLoad(400, Duration.ofSeconds(5));
+        runLoad(2_000, Duration.ofSeconds(5));
+    }
+
+    // Run a load test against a fresh provider A, so its ledger only holds this run's charges
+    private static void runLoad(int ratePerSecond, Duration duration) throws Exception {
+        SimulatedProvider provider = newProviderA();
+
+        List<ChargeResult> results;
+        try (provider) {
+            results = sendLoad(provider, ratePerSecond, duration);
+        } // closing the provider waits for charges it was still doing after the caller gave up
+
+        printReport(provider, ratePerSecond, duration, results);
+    }
+
+    private static SimulatedProvider newProviderA() {
         // Create a capacity gate with 40 workers, a queue of 100, and a max wait of 200ms
         CapacityGate gateA = new CapacityGate(40, 100, Duration.ofMillis(200));
 
