@@ -18,7 +18,7 @@ public record ChargeResult(ChargeOutcome outcome, String reference, Duration lat
         Objects.requireNonNull(outcome, "outcome");
         Objects.requireNonNull(latency, "latency");
 
-        // If the caller never got an answer, there is no reference. If the caller did get an answer, there must be a reference.
+        // If the outcome is REJECTED, the provider never got a chance to charge, so there is no reference.
         if ((outcome.nothingCharged() || outcome == ChargeOutcome.UNKNOWN) && reference != null) {
             throw new IllegalArgumentException(outcome + " charge has no reference");
         }
