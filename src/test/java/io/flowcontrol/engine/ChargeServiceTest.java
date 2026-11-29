@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -110,7 +111,7 @@ class ChargeServiceTest {
         provider.answers(result(ChargeOutcome.FAILED, null), approved("ref-2"));
 
         assertEquals(ChargeOutcome.FAILED, service.charge(MERCHANT, KEY, AMOUNT).outcome());
-        assertTrue(service.status(KEY).isEmpty(), "key should be free after nothing was charged");
+        assertTrue(service.status(MERCHANT, KEY).isEmpty(), "key should be free after nothing was charged");
 
         Charge retry = service.charge(MERCHANT, KEY, AMOUNT);
         assertEquals("ref-2", retry.reference());
@@ -166,9 +167,9 @@ class ChargeServiceTest {
         service.charge(MERCHANT, KEY, AMOUNT);
         provider.lookupAnswer = Optional.of(approved("ref-1").call());
 
-        assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
+        assertEquals("ref-1", service.status(MERCHANT, KEY).orElseThrow().reference());
         provider.lookupAnswer = Optional.empty(); // the next status must come from memory, not the provider
-        assertEquals("ref-1", service.status(KEY).orElseThrow().reference());
+        assertEquals("ref-1", service.status(MERCHANT, KEY).orElseThrow().reference());
     }
 
     // Over the global limit a new charge is THROTTLED, never sent, and its key freed so a later retry can charge
@@ -184,7 +185,7 @@ class ChargeServiceTest {
 
         assertEquals(ChargeOutcome.THROTTLED, throttled.outcome());
         assertEquals(1, provider.charges);
-        assertTrue(limited.status(KEY).isEmpty(), "key should be free after being throttled");
+        assertTrue(limited.status(MERCHANT, KEY).isEmpty(), "key should be free after being throttled");
         assertTrue(limited.retryAfter(MERCHANT).compareTo(Duration.ZERO) > 0);
     }
 
@@ -270,7 +271,7 @@ class ChargeServiceTest {
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
-        assertTrue(service.status("never-used").isEmpty());
+        assertTrue(service.status(MERCHANT, "never-used").isEmpty());
     }
 
     // If the provider call blows up, the request may still have arrived, so the key is held as UNKNOWN, not freed
@@ -281,7 +282,7 @@ class ChargeServiceTest {
 
         provider.lookupAnswer = Optional.of(unknown().call());
 
-        assertEquals(ChargeOutcome.UNKNOWN, service.status(KEY).orElseThrow().outcome());
+        assertEquals(ChargeOutcome.UNKNOWN, service.status(MERCHANT, KEY).orElseThrow().outcome());
         assertEquals(ChargeOutcome.UNKNOWN, service.charge(MERCHANT, KEY, AMOUNT).outcome());
         assertEquals(1, provider.charges);
     }
@@ -298,6 +299,8 @@ class ChargeServiceTest {
         private final Queue<Answer> answers = new ArrayDeque<>();
         private Optional<ChargeResult> lookupAnswer = Optional.empty();
         private volatile int charges = 0;
+        private final List<String> sentKeys = new CopyOnWriteArrayList<>(); // keys the provider saw
+        private volatile String lookedUpKey;
 
         FakeProvider() {
             super("fake", Duration.ZERO, 0, 0, new CapacityGate(1, 0, Duration.ZERO));
@@ -312,6 +315,7 @@ class ChargeServiceTest {
             Answer next;
             synchronized (this) {
                 charges++;
+                sentKeys.add(idempotencyKey);
                 next = answers.remove(); // throws if a test charges more often than it scripted
             }
             return next.call();
@@ -319,6 +323,7 @@ class ChargeServiceTest {
 
         @Override
         public Optional<ChargeResult> lookup(String idempotencyKey) {
+            lookedUpKey = idempotencyKey;
             return lookupAnswer;
         }
     }
