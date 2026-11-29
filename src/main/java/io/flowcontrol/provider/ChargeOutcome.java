@@ -10,5 +10,13 @@ public enum ChargeOutcome {
     DECLINED,
 
     /** The provider hit an error and charged nothing. Safe to retry later. */
-    FAILED
+    FAILED,
+
+    /** The provider was too busy to take the request, so nothing was charged. Retry later, slower. */
+    REJECTED;
+
+    /** True if the customer was definitely not charged. */
+    public boolean nothingCharged() {
+        return this == FAILED || this == REJECTED;
+    }
 }
