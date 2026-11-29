@@ -1,0 +1,79 @@
+package io.flowcontrol;
+
+import io.flowcontrol.provider.SimulatedProvider;
+import io.flowcontrol.routing.Router;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+/** Creates the shared providers and router from the `flowcontrol` settings in application.yml. */
+@Configuration
+@EnableConfigurationProperties(FlowControlConfig.Settings.class)
+public class FlowControlConfig {
+
+    // The logger is used to report the providers that were created from the settings, so the user can see what the system is doing.
+    private static final Logger log = LoggerFactory.getLogger(FlowControlConfig.class);
+
+    /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
+    @ConfigurationProperties("flowcontrol")
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, List<ProviderSpec> providers) {
+
+        public Settings {
+            Objects.requireNonNull(timeout, "flowcontrol.timeout");
+            Objects.requireNonNull(maxQueueWait, "flowcontrol.max-queue-wait");
+
+            // Immutable copy of the list, so nobody can change the settings after startup
+            if (providers == null || providers.isEmpty()) {
+                throw new IllegalArgumentException("flowcontrol.providers is empty");
+            }
+
+            providers = List.copyOf(providers); // immutable, so nobody can change the settings after startup
+        }
+    }
+
+    /** One entry under `flowcontrol.providers`. */
+    public record ProviderSpec(String id, int capacityPerSecond, Duration meanLatency, double failureRate) {
+
+        public ProviderSpec {
+            Objects.requireNonNull(id, "provider id");
+            Objects.requireNonNull(meanLatency, id + ".mean-latency");
+            if (capacityPerSecond < 1)  { 
+                throw new IllegalArgumentException(id + ".capacity-per-second must be at least 1");
+            }
+        }
+    }
+
+    /** All providers as one bean; Spring calls close() on shutdown, which waits for their leftover work. */
+    public record Providers(List<SimulatedProvider> all) implements AutoCloseable {
+
+        @Override
+        public void close() {
+            all.forEach(SimulatedProvider::close);
+        }
+    }
+
+    @Bean
+    Providers providers(Settings settings) {
+        List<SimulatedProvider> all = new ArrayList<>();
+
+        // Create a provider for each entry in the settings, and log what was created so the user can see it
+        for (ProviderSpec spec : settings.providers()) {
+            all.add(SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait()));
+            log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
+        }
+
+        return new Providers(List.copyOf(all));
+    }
+
+    @Bean
+    Router router(Providers providers) {
+        return Router.roundRobin(providers.all());
+    }
+}
