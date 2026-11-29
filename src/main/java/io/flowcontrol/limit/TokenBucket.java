@@ -60,6 +60,12 @@ public class TokenBucket {
         return tokens >= 1 ? Duration.ZERO : Duration.ofNanos((long) Math.ceil((1 - tokens) / tokensPerNano));
     }
 
+    // A full bucket behaves exactly like a brand-new one, so it can be thrown away and recreated later
+    public synchronized boolean isFull() {
+        refill();
+        return tokens >= burst;
+    }
+
     // Lazy refill: no background timer, just add what accrued since last time, capped at the burst size
     private void refill() {
         long now = clock.getAsLong();
