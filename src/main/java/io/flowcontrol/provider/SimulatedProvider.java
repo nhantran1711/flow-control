@@ -2,6 +2,7 @@ package io.flowcontrol.provider;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -18,7 +19,8 @@ import java.util.concurrent.TimeoutException;
  * fails some requests, and declines some charges.
  *
  * Like a real remote provider, it keeps working on a request after the caller stops waiting,
- * and records every charge in its own ledger. Close it to wait for that leftover work.
+ * remembers every request by its idempotency key, and can be asked what happened to one.
+ * Close it to wait for leftover work.
  */
 public class SimulatedProvider implements AutoCloseable {
 
@@ -31,16 +33,11 @@ public class SimulatedProvider implements AutoCloseable {
     private final double declineRate;
     private final CapacityGate gate;
 
-
-
-
-    // The provider's own record of what happened to each charge it processed
-    private final Map<String, ChargeOutcome> ledger = new ConcurrentHashMap<>();
+    // The provider's own record of every request, by idempotency key; a repeated key joins the existing charge
+    private final Map<String, Future<ChargeResult>> calls = new ConcurrentHashMap<>();
 
     // The provider's side of each call runs here, so a caller giving up doesn't stop the work
     private final ExecutorService server = Executors.newVirtualThreadPerTaskExecutor();
-
-
 
     public SimulatedProvider(String id, Duration meanLatency, double failureRate, double declineRate,
                              CapacityGate gate) {
@@ -80,7 +77,6 @@ public class SimulatedProvider implements AutoCloseable {
 
             // Report how long the caller waited, which includes any delay in getting the answer back
             return new ChargeResult(answer.outcome(), answer.reference(), Duration.ofNanos(System.nanoTime() - start));
-
 
         } catch (TimeoutException e) {
             // Deliberately no call.cancel(): a request that has been sent can't be taken back
@@ -155,7 +151,6 @@ public class SimulatedProvider implements AutoCloseable {
             // 5. If it didn't fail, it either declined or approved
             String reference = id + "_" + UUID.randomUUID();
             ChargeOutcome outcome = roll < failureRate + declineRate ? ChargeOutcome.DECLINED : ChargeOutcome.APPROVED;
-            ledger.put(reference, outcome);
             return new ChargeResult(outcome, reference, took);
         } finally {
             // Always give the worker back, even if the sleep was interrupted
