@@ -1,6 +1,7 @@
 package io.flowcontrol.engine;
 
 import io.flowcontrol.FlowControlConfig;
+import io.flowcontrol.limit.KeyedLimiter;
 import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
@@ -60,16 +61,21 @@ public class ChargeService {
     private final Router router;
     private final Duration timeout;
 
-    // Caps new charges across the whole API; replays and status checks never spend from it
+    // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
+    private static final int MAX_TRACKED_MERCHANTS = 10_000;
+
+    // Caps new charges across the whole API, and per merchant; replays and status checks never spend from them
     private final TokenBucket globalLimit;
+    private final KeyedLimiter merchantLimits;
 
     public ChargeService(Router router, FlowControlConfig.Settings settings) {
         this.router = router;
         this.timeout = settings.timeout();
         this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
+        this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
 
-    public Charge charge(String key, long amountCents) throws InterruptedException {
+    public Charge charge(String merchant, String key, long amountCents) throws InterruptedException {
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
         Provider provider = router.pick();
@@ -78,11 +84,11 @@ public class ChargeService {
         // 2. Claim the key atomically: only one request per key ever gets past this line
         Attempt existing = attempts.putIfAbsent(key, sent);
         if (existing != null) {
-            return retry(key, existing, amountCents);
+            return retry(merchant, key, existing, amountCents);
         }
 
-        // 3. Over the global limit: free the key and turn the request away; it was never sent, so nothing was charged
-        if (!globalLimit.tryAcquire()) {
+        // 3. Check the rate limits: if either is full, free the key and return THROTTLED
+        if (!merchantLimits.tryAcquire(merchant) || !globalLimit.tryAcquire()) {
             attempts.remove(key, sent);
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }
