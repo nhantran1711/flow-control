@@ -228,6 +228,45 @@ class ChargeServiceTest {
         assertTrue(replay.replayed());
     }
 
+    // Two merchants may both use "order-1": they're two separate charges, and neither sees the other's
+    @Test
+    void sameKeyFromTwoMerchantsIsTwoSeparateCharges() throws InterruptedException {
+        provider.answers(approved("ref-A"), approved("ref-B"));
+
+        Charge a = service.charge("merchant-a", KEY, AMOUNT);
+        Charge b = service.charge("merchant-b", KEY, AMOUNT + 500); // a different amount is fine: it's not the same payment
+
+        assertEquals("ref-A", a.reference());
+        assertEquals("ref-B", b.reference());
+        assertFalse(b.replayed(), "merchant-b must not be replayed merchant-a's charge");
+        assertEquals("ref-B", service.status("merchant-b", KEY).orElseThrow().reference());
+        assertTrue(service.status("merchant-c", KEY).isEmpty(), "another merchant can't see the charge at all");
+        assertEquals(2, provider.charges);
+    }
+
+    // The provider dedupes by key too, so it must get a different key per merchant, unambiguous even with ':' in the ids
+    @Test
+    void providerGetsAKeyScopedToTheMerchant() throws InterruptedException {
+        provider.answers(approved("ref-1"), approved("ref-2"));
+
+        service.charge("a:b", "c", AMOUNT);
+        service.charge("a", "b:c", AMOUNT); // naive "merchant:key" would make both "a:b:c"
+
+        assertEquals(2, provider.sentKeys.stream().distinct().count());
+    }
+
+    // Resolving an UNKNOWN asks the provider about the very key the charge was sent with
+    @Test
+    void lookupUsesTheSameKeyAsTheCharge() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(approved("ref-1").call());
+
+        service.status(MERCHANT, KEY);
+
+        assertEquals(provider.sentKeys.get(0), provider.lookedUpKey);
+    }
+
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
