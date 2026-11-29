@@ -86,19 +86,28 @@ public class ChargeService {
             attempts.put(key, new Attempt(amountCents, provider.getId(), result));
         }
 
-        return new Charge(result.outcome(), provider.getId(), result.reference(), result.latency(), false);
+        return toCharge(sent.withResult(result), false);
     }
 
-    // A second request with a key we've seen: never charge again, only report what the first one did
-    private static Charge replay(String key, Attempt existing, long amountCents) {
-        
-        // The first request was for a different amount, or is still in progress, so the second request can't be satisfied
+    // What we know about a key, asking the provider first if it's still unresolved; empty if we've never seen the key
+    public Optional<Charge> status(String key) {
+        Attempt attempt = attempts.get(key);
+        if (attempt == null) {
+            return Optional.empty();
+        }
+        return Optional.of(toCharge(isUnresolved(attempt) ? resolve(key, attempt) : attempt, true));
+    }
+
+    // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
+    private Charge retry(String key, Attempt existing, long amountCents) throws InterruptedException {
+
+        // The first request was for a different amount, so this one can't be the same payment
         if (existing.amountCents() != amountCents) {
             throw new IdempotencyConflict(IdempotencyConflict.Reason.DIFFERENT_REQUEST,
                     "key " + key + " was already used for a charge of " + existing.amountCents() + " cents");
         }
 
-        // The first request is still in progress, so the second request can't be satisfied yet
+        // The first request is still waiting for its answer, so this one can't be satisfied yet
         if (existing.result() == null) {
             throw new IdempotencyConflict(IdempotencyConflict.Reason.IN_PROGRESS,
                     "a charge with key " + key + " is still in progress");
