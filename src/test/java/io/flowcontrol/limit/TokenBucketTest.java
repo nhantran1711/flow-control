@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -96,6 +97,20 @@ class TokenBucketTest {
             }
         }
         assertEquals(1_000, granted.sum());
+    }
+
+    // Retry-After needs the wait for the next token: zero while one is there, then the time left until it refills
+    @Test
+    void reportsTimeUntilTheNextToken() {
+        TokenBucket bucket = new TokenBucket(10, 1, now::get); // one token every 100 ms
+        assertEquals(Duration.ZERO, bucket.timeUntilNextToken());
+
+        bucket.tryAcquire();
+        assertEquals(Duration.ofMillis(100), bucket.timeUntilNextToken());
+        advance(30);
+        assertEquals(Duration.ofMillis(70), bucket.timeUntilNextToken());
+        advance(70);
+        assertEquals(Duration.ZERO, bucket.timeUntilNextToken());
     }
 
     // A rate of zero or less, or a burst below one, would refuse everything forever, so it's a config error
