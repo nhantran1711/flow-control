@@ -129,9 +129,9 @@ class ChargeControllerTest {
     // GET answers 200 with what's known about a key, even when that's still UNKNOWN
     @Test
     void statusOfKnownKeyIs200() throws Exception {
-        when(chargeService.status(KEY)).thenReturn(Optional.of(charge(ChargeOutcome.UNKNOWN, null, true)));
+        when(chargeService.status(MERCHANT, KEY)).thenReturn(Optional.of(charge(ChargeOutcome.UNKNOWN, null, true)));
 
-        mvc.perform(get("/charges/{key}", KEY))
+        mvc.perform(get("/charges/{key}", KEY).header("Merchant-Id", MERCHANT))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.outcome").value("UNKNOWN"));
     }
@@ -139,9 +139,9 @@ class ChargeControllerTest {
     // GET for a key that was never used is 404
     @Test
     void statusOfUnknownKeyIs404() throws Exception {
-        when(chargeService.status("nope")).thenReturn(Optional.empty());
+        when(chargeService.status(MERCHANT, "nope")).thenReturn(Optional.empty());
 
-        mvc.perform(get("/charges/{key}", "nope"))
+        mvc.perform(get("/charges/{key}", "nope").header("Merchant-Id", MERCHANT))
                 .andExpect(status().isNotFound())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
     }
