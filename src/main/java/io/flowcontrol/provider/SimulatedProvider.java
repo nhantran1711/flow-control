@@ -100,6 +100,11 @@ public class SimulatedProvider implements AutoCloseable {
         server.close();
     }
 
+    // True if this request finished without charging anything, so the same key may be tried again
+    private static boolean chargedNothing(Future<ChargeResult> call) {
+        return call.state() == Future.State.SUCCESS && call.resultNow().outcome().nothingCharged();
+    }
+
     // The provider's side of one charge. Returns the outcome and how long it took,
     // including any time spent waiting for a free worker
     private ChargeResult process(long amountCents) throws InterruptedException {
