@@ -16,6 +16,12 @@ import java.util.concurrent.Future;
 
 public class Main {
 
+    // How long the caller waits for a provider's answer before giving up
+    private static final Duration TIMEOUT = Duration.ofMillis(250);
+
+    
+    
+    
     public static void main(String[] args) throws Exception {
 
         // Create a capacity gate with 40 workers, a queue of 100, and a max wait of 200ms
