@@ -66,12 +66,13 @@ public class SimulatedProvider implements AutoCloseable {
     }
 
     // The caller's side of a charge. Returns the outcome, a reference if it was recorded, and how long it took.
-    public ChargeResult charge(long amountCents, Duration timeout) throws InterruptedException {
+    public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
 
         long start = System.nanoTime();
 
-        // 1. "Send the request": from here on the provider works on it whatever the caller does
-        Future<ChargeResult> call = server.submit(() -> process(amountCents));
+        // 1. "Send the request": a new key starts a charge, a known key joins it, unless the earlier try charged nothing
+        Future<ChargeResult> call = calls.compute(idempotencyKey, (key, earlier) ->
+                earlier == null || chargedNothing(earlier) ? server.submit(() -> process(amountCents)) : earlier);
 
         // 2. Wait for the answer, but only up to the timeout
         try {
