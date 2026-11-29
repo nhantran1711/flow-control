@@ -77,18 +77,16 @@ public class Main {
 
         // Tally outcomes, and keep the latency of every charge that got a worker
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
-        long[] servedNanos = new long[futures.size()];
-        int served = 0;
+        List<Duration> answered = new ArrayList<>();
 
-        // Wait for all the charges to finish and tally the results
-        for (Future<ChargeResult> future : futures) {
 
-            ChargeResult result = future.get();
+        // Count what the caller saw, and collect the latencies of charges that were answered in time                         
+        for (ChargeResult result : results) {
             counts.merge(result.outcome(), 1, Integer::sum);
 
-            // Only count the latency of charges that got a worker. Rejected charges never got a worker, so they don't count.
-            if (result.outcome() != ChargeOutcome.REJECTED) {
-                servedNanos[served++] = result.latency().toNanos();
+            // Only count the latencies of charges that were answered in time. Rejected and UNKNOWN charges are not included.
+            if (result.outcome() != ChargeOutcome.REJECTED && result.outcome() != ChargeOutcome.UNKNOWN) {
+                answered.add(result.latency());
             }
         }
 
