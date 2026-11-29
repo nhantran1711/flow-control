@@ -3,7 +3,7 @@ package io.flowcontrol.engine;
 import io.flowcontrol.FlowControlConfig;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
-import io.flowcontrol.provider.SimulatedProvider;
+import io.flowcontrol.provider.Provider;
 import io.flowcontrol.routing.Router;
 import java.io.Serial;
 import java.time.Duration;
@@ -45,7 +45,7 @@ public class ChargeService {
     }
 
     // What we remember about one key: the request, where it was sent, and its result (null while in progress)
-    private record Attempt(long amountCents, SimulatedProvider provider, ChargeResult result) {
+    private record Attempt(long amountCents, Provider provider, ChargeResult result) {
 
         Attempt withResult(ChargeResult newResult) {
             return new Attempt(amountCents, provider, newResult);
@@ -67,7 +67,7 @@ public class ChargeService {
     public Charge charge(String key, long amountCents) throws InterruptedException {
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
-        SimulatedProvider provider = router.pick();
+        Provider provider = router.pick();
         Attempt sent = new Attempt(amountCents, provider, null);
 
         // 2. Claim the key atomically: only one request per key ever gets past this line
