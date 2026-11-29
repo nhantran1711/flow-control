@@ -51,6 +51,20 @@ public class SimulatedProvider implements AutoCloseable {
         this.gate = gate;
     }
 
+    // Creates a provider sized by Little's law: workers = capacity x latency, line = capacity x max queue wait
+    public static SimulatedProvider withCapacity(String id, int capacityPerSecond, Duration meanLatency, double failureRate, double declineRate, Duration maxQueueWait) {
+        
+        // How many requests arrive in `time` at `ratePerSecond`, e.g. 500/s for 80 ms = 40
+        CapacityGate gate = new CapacityGate(countIn(capacityPerSecond, meanLatency), countIn(capacityPerSecond, maxQueueWait), maxQueueWait);
+        
+        return new SimulatedProvider(id, meanLatency, failureRate, declineRate, gate);
+    }
+
+    // How many requests arrive in `time` at `ratePerSecond`, e.g. 500/s for 80 ms = 40
+    private static int countIn(int ratePerSecond, Duration time) {
+        return (int) Math.round(ratePerSecond * time.toNanos() / 1e9);
+    }
+
     // The caller's side of a charge. Returns the outcome, a reference if it was recorded, and how long it took.
     public ChargeResult charge(long amountCents, Duration timeout) throws InterruptedException {
 
