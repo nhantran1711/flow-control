@@ -17,9 +17,9 @@ public record ChargeResult(ChargeOutcome outcome, String reference, Duration lat
         Objects.requireNonNull(outcome, "outcome");
         Objects.requireNonNull(latency, "latency");
 
-        // A failed charge has no reference, because nothing was charged.
-        if (outcome == ChargeOutcome.FAILED && reference != null) {
-            throw new IllegalArgumentException("a failed charge has no reference");
+        // A failed or rejected charge has no reference, because nothing was charged.
+        if (outcome.nothingCharged() && reference != null) {
+            throw new IllegalArgumentException(outcome + " charge has no reference");
         }
     }
 }
