@@ -109,12 +109,22 @@ public class Main {
                     percentileMillis(sorted, 0.50), percentileMillis(sorted, 0.95),
                     percentileMillis(sorted, 0.99), percentileMillis(sorted, 1.00));
         }
+
+        // The point of this step: the provider charged more customers than the caller knows about
+        long callerApproved = counts.getOrDefault(ChargeOutcome.APPROVED, 0);
+        long ledgerApproved = provider.countInLedger(ChargeOutcome.APPROVED);
+        System.out.printf("  Approved: caller knows of %,d, provider ledger has %,d -> %,d charged without the caller knowing%n",
+                callerApproved, ledgerApproved, ledgerApproved - callerApproved);
     }
 
-    // Convert a sorted array of latencies in nanoseconds to the given percentile in milliseconds
-    private static long percentileMillis(long[] sortedNanos, double p) {
-        int rank = (int) Math.ceil(p * sortedNanos.length); // 1-based position in the sorted list
-        
-        return Duration.ofNanos(sortedNanos[Math.max(rank, 1) - 1]).toMillis();
+    private static double percent(long part, long whole) {
+        return 100.0 * part / whole;
+    }
+
+    // Nearest-rank percentile of sorted latencies, in milliseconds
+    private static long percentileMillis(List<Duration> sorted, double p) {
+        int rank = (int) Math.ceil(p * sorted.size()); // 1-based position in the sorted list
+
+        return sorted.get(Math.max(rank, 1) - 1).toMillis();
     }
 }
