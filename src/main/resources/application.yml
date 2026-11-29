@@ -4,6 +4,9 @@ spring:
   threads:
     virtual:
       enabled: true # each HTTP request runs on its own virtual thread
+  mvc:
+    problemdetails:
+      enabled: true # errors come back as RFC 9457 problem+json, including the reason
 
 # Our own settings, bound to FlowControlConfig.Settings (kebab-case here, camelCase in Java)
 flowcontrol:
