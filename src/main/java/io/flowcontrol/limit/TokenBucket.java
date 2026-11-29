@@ -1,0 +1,55 @@
+package io.flowcontrol.limit;
+
+import java.util.function.LongSupplier;
+
+/** A rate limiter: tokens refill at a steady rate up to a burst size, and each request spends one or is refused. */
+public class TokenBucket {
+
+    private final double tokensPerNano;
+    private final int burst;
+    private final LongSupplier clock;
+
+    private double tokens;     // tokens available right now; fractional, so slow rates still add up
+    private long lastRefill;   // clock reading when tokens was last brought up to date
+
+    // Uses the real clock; the bucket starts full, so a burst is allowed straight away
+    public TokenBucket(double ratePerSecond, int burst) {
+        this(ratePerSecond, burst, System::nanoTime);
+    }
+
+    // The clock (in nanoseconds) can be passed in, so tests can move time forward without sleeping
+    public TokenBucket(double ratePerSecond, int burst, LongSupplier clock) {
+        
+        // Validate the arguments before using them, so a bad bucket can never exist
+        if (!(ratePerSecond > 0)) {
+            throw new IllegalArgumentException("ratePerSecond must be positive");
+        }
+
+        // A burst of 0 would never allow any requests, so it doesn't make sense
+        if (burst < 1) {
+            throw new IllegalArgumentException("burst must be at least 1");
+        }
+
+        this.tokensPerNano = ratePerSecond / 1e9;
+        this.burst = burst;
+        this.clock = clock;
+        this.tokens = burst;
+        this.lastRefill = clock.getAsLong();
+    }
+
+    // Spends one token if there is one; never waits, so a refused caller can be turned away at once
+    public synchronized boolean tryAcquire() {
+        refill();
+        if (tokens < 1) {
+            return false;
+        }
+        tokens -= 1;
+        return true;
+    }
+
+    // Lazy refill: no background timer, just add what accrued since last time, capped at the burst size
+    private void refill() {
+        long now = clock.getAsLong();
+        tokens = Math.min(burst, tokens + (now - lastRefill) * tokensPerNano);
+    }
+}
