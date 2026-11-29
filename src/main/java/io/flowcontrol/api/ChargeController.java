@@ -56,9 +56,15 @@ public class ChargeController {
         // The service routes and charges, or replays the stored result if this key was seen before
         Charge charge = chargeService.charge(key, request.amountCents());
 
-        return ResponseEntity.status(statusFor(charge.outcome()))
-                .header("Idempotent-Replayed", String.valueOf(charge.replayed()))
-                .body(toResponse(charge));
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(statusFor(charge.outcome()))
+                .header("Idempotent-Replayed", String.valueOf(charge.replayed()));
+
+        // Retry-After is in whole seconds, so round up: telling the client to come back too early just gets another 429
+        if (charge.outcome() == ChargeOutcome.THROTTLED) {
+            response.header(HttpHeaders.RETRY_AFTER, String.valueOf(Math.max(1, ceilSeconds(chargeService.retryAfter()))));
+        }
+
+        return response.body(toResponse(charge));
     }
 
     // Look up what happened to a charge, e.g. after an UNKNOWN; 200 with the outcome, or 404 if the key was never used
