@@ -76,20 +76,21 @@ public class ChargeService {
     }
 
     public Charge charge(String merchant, String key, long amountCents) throws InterruptedException {
+        ChargeKey id = new ChargeKey(merchant, key);
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
         Provider provider = router.pick();
         Attempt sent = new Attempt(amountCents, provider, null);
 
         // 2. Claim the key atomically: only one request per key ever gets past this line
-        Attempt existing = attempts.putIfAbsent(key, sent);
+        Attempt existing = attempts.putIfAbsent(id, sent);
         if (existing != null) {
-            return retry(merchant, key, existing, amountCents);
+            return retry(id, existing, amountCents);
         }
 
         // 3. Check the rate limits: if either is full, free the key and return THROTTLED
         if (!merchantLimits.tryAcquire(merchant) || !globalLimit.tryAcquire()) {
-            attempts.remove(key, sent);
+            attempts.remove(id, sent);
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }
 
