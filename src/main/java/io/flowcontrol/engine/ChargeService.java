@@ -1,6 +1,7 @@
 package io.flowcontrol.engine;
 
 import io.flowcontrol.FlowControlConfig;
+import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
@@ -59,9 +60,13 @@ public class ChargeService {
     private final Router router;
     private final Duration timeout;
 
+    // Caps new charges across the whole API; replays and status checks never spend from it
+    private final TokenBucket globalLimit;
+
     public ChargeService(Router router, FlowControlConfig.Settings settings) {
         this.router = router;
         this.timeout = settings.timeout();
+        this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
     }
 
     public Charge charge(String key, long amountCents) throws InterruptedException {
@@ -76,7 +81,13 @@ public class ChargeService {
             return retry(key, existing, amountCents);
         }
 
-        // 3. We own the key: charge
+        // 3. Over the global limit: free the key and turn the request away; it was never sent, so nothing was charged
+        if (!globalLimit.tryAcquire()) {
+            attempts.remove(key, sent);
+            return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
+        }
+
+        // 4. We own the key: charge
         ChargeResult result;
         try {
             result = provider.charge(key, amountCents, timeout);
@@ -86,7 +97,7 @@ public class ChargeService {
             throw e;
         }
 
-        // 4. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
+        // 5. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
         if (result.outcome().nothingCharged()) {
             attempts.remove(key);
         } else {
