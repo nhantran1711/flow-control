@@ -96,18 +96,18 @@ public class ChargeService {
         // 4. We own the key: charge
         ChargeResult result;
         try {
-            result = provider.charge(key, amountCents, timeout);
+            result = provider.charge(id.forProvider(), amountCents, timeout);
         } catch (InterruptedException | RuntimeException e) {
             // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
-            attempts.put(key, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
+            attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
             throw e;
         }
 
         // 5. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
         if (result.outcome().nothingCharged()) {
-            attempts.remove(key);
+            attempts.remove(id);
         } else {
-            attempts.put(key, sent.withResult(result));
+            attempts.put(id, sent.withResult(result));
         }
 
         return toCharge(sent.withResult(result), false);
