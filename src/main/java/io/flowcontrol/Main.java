@@ -45,9 +45,11 @@ public class Main {
 
     public static void main(String[] args) throws Exception {
 
-        // Together the providers can handle 1,000 req/s. 900 req/s should fit, 2,000 req/s can't.
-        runLoad(900, Duration.ofSeconds(5));
-        runLoad(2_000, Duration.ofSeconds(5));
+        // Together the providers can handle 1,000 req/s. 900 req/s should fit, 2,000 req/s can't. Each without, then with limits.
+        for (int rate : List.of(900, 2_000)) {
+            runLoad(rate, Duration.ofSeconds(5), false);
+            runLoad(rate, Duration.ofSeconds(5), true);
+        }
     }
 
     // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
