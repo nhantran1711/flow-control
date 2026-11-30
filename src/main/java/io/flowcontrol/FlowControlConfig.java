@@ -24,11 +24,12 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, List<ProviderSpec> providers) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
             Objects.requireNonNull(maxQueueWait, "flowcontrol.max-queue-wait");
+            Objects.requireNonNull(routing, "flowcontrol.routing");
 
             // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
             if (globalLimitPerSecond < 1) {
@@ -93,8 +94,18 @@ public class FlowControlConfig {
         return new Providers(List.copyOf(all));
     }
 
+    // The router named in flowcontrol.routing; each provider is weighted by its capacity (settings and providers are in the same order)
     @Bean
-    Router router(Providers providers) {
-        return Router.roundRobin(providers.all());
+    Router router(Providers providers, Settings settings) {
+        List<Router.Weighted> weighted = new ArrayList<>();
+
+        // Build the weighted list in the same order as the settings, so the user can see which provider is which weight
+        for (int i = 0; i < providers.all().size(); i++) {
+            weighted.add(new Router.Weighted(providers.all().get(i), settings.providers().get(i).capacityPerSecond()));
+        }
+
+        
+        log.info("Routing: {}", settings.routing());
+        return Router.create(settings.routing(), weighted);
     }
 }
