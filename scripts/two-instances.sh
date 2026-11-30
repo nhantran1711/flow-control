@@ -68,3 +68,33 @@ echo "   the simulator's books: charged $(charged "lost$run" "lost-$run") time(s
 echo "   the client retries: $(charge $A "lost$run" "lost-$run")"
 sleep 1
 echo "   the simulator's books now: charged $(charged "lost$run" "lost-$run") time(s)"
+
+record() { docker compose exec -T redis redis-cli GET "attempt:${#1}:$1:$2" | jq -r '.outcome // "in progress"' 2>/dev/null || echo "none"; }
+
+echo
+echo "4) Instance 1 dies for good while a charge is UNKNOWN, and the client never asks"
+slow_providers
+echo "   POST gone-$run to instance 1: $(charge $A "gone$run" "gone-$run")"
+docker compose kill flowcontrol-1 >/dev/null 2>&1
+heal_providers
+echo "   the record right after: $(record "gone$run" "gone-$run")"
+sleep 4
+echo "   4 s later, nobody asked: $(record "gone$run" "gone-$run") (settled by instance 2's reconciler?)"
+docker compose start flowcontrol-1 >/dev/null 2>&1
+until curl -sf "$A/actuator/health" >/dev/null; do sleep 1; done
+
+echo
+echo "5) Instance 1 dies mid-charge (before it can store any outcome)"
+slow_providers
+charge $A "mid$run" "mid-$run" >/dev/null &
+sleep 0.1
+docker compose kill flowcontrol-1 >/dev/null 2>&1
+heal_providers
+echo "   the record right after: $(record "mid$run" "mid-$run")"
+echo "   the client retries at instance 2: $(charge $B "mid$run" "mid-$run")"
+sleep 7
+echo "   7 s later (timeout + 5 s grace passed): $(record "mid$run" "mid-$run")"
+echo "   the client retries at instance 2: $(charge $B "mid$run" "mid-$run")"
+echo "   the simulator's books: charged $(charged "mid$run" "mid-$run") time(s)"
+docker compose start flowcontrol-1 >/dev/null 2>&1
+until curl -sf "$A/actuator/health" >/dev/null; do sleep 1; done
