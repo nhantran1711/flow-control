@@ -14,8 +14,7 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"] # AOF: every write logged to disk, so a restart keeps held keys (UNKNOWNs above all)
-    volumes: ["redis-data:/data"]
-    ports: ["6379:6379"]
+    volumes: ["redis-data:/data"] # no host port: only the instances use it (inspect with docker compose exec redis redis-cli)
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
