@@ -130,6 +130,11 @@ public class PacedQueue {
         }
     }
 
+    // The bucket that paces this line, so its rate can be adjusted
+    public TokenBucket bucket() {
+        return bucket;
+    }
+
     // How many requests are waiting right now
     public int queued() {
         lock.lock();

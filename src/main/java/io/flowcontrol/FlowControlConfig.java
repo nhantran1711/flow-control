@@ -186,7 +186,7 @@ public class FlowControlConfig {
 
         // Build the controlled list in the same order as the settings, so the user can see which provider is which latency
         for (int i = 0; i < providers.all().size(); i++) {
-            controlled.add(new Controller.Controlled(providers.all().get(i), settings.providers().get(i).meanLatency()));
+            controlled.add(new Controller.Controlled(providers.all().get(i), settings.providers().get(i).meanLatency(), settings.providers().get(i).capacityPerSecond()));
         }
         
         return new Controller(controlled);
