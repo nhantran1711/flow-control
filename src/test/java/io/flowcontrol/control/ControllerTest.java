@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.flowcontrol.control.Controller.Decision;
 import io.flowcontrol.control.Controller.ProviderView;
+import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
@@ -18,8 +19,8 @@ class ControllerTest {
 
     private final Watched a = new Watched("a"), b = new Watched("b");
     private final Controller controller = new Controller(List.of(
-            new Controller.Controlled(a, Duration.ofMillis(80)),
-            new Controller.Controlled(b, Duration.ofMillis(120))));
+            new Controller.Controlled(a, Duration.ofMillis(80), 500),
+            new Controller.Controlled(b, Duration.ofMillis(120), 300)), true);
 
     // The first tick has nothing to compare with, so throughput starts at 0
     @Test
@@ -61,7 +62,7 @@ class ControllerTest {
     // The snapshot carries errors and load through, and ticks count up
     @Test
     void snapshotCarriesErrorsAndLoad() {
-        a.stats = new Provider.Stats(7, 3, true, Duration.ofMillis(80), 0.25, 10);
+        a.stats = new Provider.Stats(7, 3, true, Duration.ofMillis(80), 0.25, 10, 0);
         controller.tick(0);
         ProviderView view = controller.tick(ms(100)).providers().getFirst();
 
@@ -85,18 +86,115 @@ class ControllerTest {
         assertEquals(150, kept.getLast().tick());
     }
 
+    // A tick with `samples` more charges measured than the last one, at this latency, `congested` of them timed out or refused
+    private long total = 0, totalCongested = 0, clock = 0;
+
+    private ProviderView tickA(int samples, long latencyMs, int congested) {
+        total += samples;
+        totalCongested += congested;
+        a.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(latencyMs), 0, total, totalCongested);
+        clock += ms(100);
+        return controller.tick(clock).providers().getFirst();
+    }
+
+    // Healthy: the rate grows by 2% of capacity a tick (500/s → +10), up to capacity, and reaching it is logged
+    @Test
+    void healthyRaisesTheRateUpToCapacity() {
+        a.bucket = new TokenBucket(450, 45);
+
+        assertEquals(460, tickA(50, 80, 0).rate(), 1e-9);
+        for (int i = 0; i < 10; i++) tickA(50, 80, 0);
+        assertEquals(500, a.bucket.ratePerSecond(), 1e-9, "never above configured capacity");
+        assertTrue(controller.decisions().getLast().change().contains("back to 500"));
+    }
+
+    // A step that would overshoot stops exactly at capacity: 495 + 10 is 500, not 505
+    @Test
+    void aRaiseNeverOvershootsCapacity() {
+        a.bucket = new TokenBucket(495, 45);
+
+        assertEquals(500, tickA(50, 80, 0).rate(), 1e-9);
+    }
+
+    // Latency above 1.5x normal cuts the rate to 85%, and the decision says why
+    @Test
+    void slowLatencyCutsTheRate() {
+        a.bucket = new TokenBucket(450, 45);
+
+        assertEquals(382.5, tickA(50, 160, 0).rate(), 1e-9);
+        Decision cut = controller.decisions().getLast();
+        assertTrue(cut.change().startsWith("rate 450 → 38"), cut.change());
+        assertTrue(cut.reason().contains("2.0x normal"));
+    }
+
+    // After a cut it waits 3 ticks before cutting again: the averages need time to show whether the cut helped
+    @Test
+    void oneCutPerCoolDown() {
+        a.bucket = new TokenBucket(450, 45);
+        tickA(50, 160, 0);              // tick 1: cut to 382.5
+        tickA(50, 160, 0);              // tick 2: still slow, but cooling down
+        assertEquals(382.5, tickA(50, 160, 0).rate(), 1e-9, "tick 3: still cooling down");
+        assertEquals(325.125, tickA(50, 160, 0).rate(), 1e-9, "tick 4: cut again");
+    }
+
+    // More than 5% of a tick's charges timing out or refused also counts as congestion
+    @Test
+    void timeoutsAndRefusalsCutTheRate() {
+        a.bucket = new TokenBucket(450, 45);
+
+        assertEquals(382.5, tickA(100, 80, 10).rate(), 1e-9);
+        assertTrue(controller.decisions().getLast().reason().contains("10% timed out or refused"));
+    }
+
+    // A handful of charges is too few to judge by share: 3 of 3 timed out doesn't cut (latency still can)
+    @Test
+    void fewChargesAreTooFewToJudge() {
+        a.bucket = new TokenBucket(450, 45);
+
+        assertEquals(460, tickA(3, 80, 3).rate(), 1e-9);
+    }
+
+    // However bad it gets, the rate never drops below 10% of capacity: a bad reading can't switch a provider off
+    @Test
+    void neverBelowTheFloor() {
+        a.bucket = new TokenBucket(450, 45);
+        for (int i = 0; i < 60; i++) tickA(50, 400, 25);
+
+        assertEquals(50, a.bucket.ratePerSecond(), 1e-9);
+    }
+
+    // Switched off (the server's default), it only observes: the rate stays as configured and nothing is logged
+    @Test
+    void observeOnlyLeavesRatesAlone() {
+        Controller watching = new Controller(List.of(new Controller.Controlled(a, Duration.ofMillis(80), 500)), false);
+        a.bucket = new TokenBucket(450, 45);
+        a.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(400), 0, 100, 50);
+
+        assertEquals(450, watching.tick(ms(100)).providers().getFirst().rate(), 1e-9);
+        assertEquals(450, a.bucket.ratePerSecond(), 1e-9);
+        assertTrue(watching.decisions().isEmpty());
+    }
+
+    // A provider with no rate limit is observed but not adjusted
+    @Test
+    void noRateLimitMeansNothingToAdjust() {
+        assertEquals(0, tickA(50, 400, 25).rate());
+        assertTrue(controller.decisions().isEmpty());
+    }
+
     private static long ms(long millis) {
         return TimeUnit.MILLISECONDS.toNanos(millis);
     }
 
     private static Provider.Stats stats(int inFlight, int queued, long latencyMs, double errorRate, long samples) {
-        return new Provider.Stats(inFlight, queued, false, Duration.ofMillis(latencyMs), errorRate, samples);
+        return new Provider.Stats(inFlight, queued, false, Duration.ofMillis(latencyMs), errorRate, samples, 0);
     }
 
     // A provider whose stats the test sets directly
     private static final class Watched implements Provider {
         private final String id;
         private Stats stats = Stats.NONE;
+        private TokenBucket bucket; // the rate limit the controller adjusts, if any
 
         Watched(String id) {
             this.id = id;
@@ -108,6 +206,7 @@ class ControllerTest {
         }
         @Override public Optional<ChargeResult> lookup(String key) { return Optional.empty(); }
         @Override public Stats stats() { return stats; }
+        @Override public Optional<TokenBucket> rateLimit() { return Optional.ofNullable(bucket); }
         @Override public void close() {}
     }
 }
