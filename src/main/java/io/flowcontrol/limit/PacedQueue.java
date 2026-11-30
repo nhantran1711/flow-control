@@ -19,11 +19,20 @@ public class PacedQueue {
 
     // maxQueued = 0 means no line at all: a request that can't go straight away is refused at once
     public PacedQueue(TokenBucket bucket, int maxQueued) {
+        this(bucket, maxQueued, Duration.ZERO);
+    }
+
+    // INTERACTIVE requests rank as if they'd arrived headStart earlier, so a BATCH request that has waited longer than that can't be overtaken
+    public PacedQueue(TokenBucket bucket, int maxQueued, Duration headStart) {
         if (maxQueued < 0) {
             throw new IllegalArgumentException("maxQueued cannot be negative");
         }
+        if (headStart.isNegative()) {
+            throw new IllegalArgumentException("headStart cannot be negative");
+        }
         this.bucket = bucket;
         this.maxQueued = maxQueued;
+        this.headStartNanos = headStart.toNanos();
     }
 
     // Waits for a token until deadlineNanos (a System.nanoTime() value); false if the line is full or the deadline passes
