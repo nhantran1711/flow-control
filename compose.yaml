@@ -16,6 +16,7 @@ services:
     image: flowcontrol:dev
     environment:
       FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
+      FLOWCONTROL_MERCHANTLIMITPERSECOND: ${MERCHANT_LIMIT:-200} # MERCHANT_LIMIT=5 docker compose up ... to make the limit visible in a demo
     ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
