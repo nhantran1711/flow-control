@@ -17,12 +17,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -112,10 +111,46 @@ public class Main {
             new Load("900/s, B flaps: fails everything for 200 ms, three times between 1 s and 2 s", e -> e * 900 / 1_000_000_000L,
                     List.of(new Fault("provider-b", Duration.ofMillis(1_000), Duration.ofMillis(1_200), 1, 1.0),
                             new Fault("provider-b", Duration.ofMillis(1_400), Duration.ofMillis(1_600), 1, 1.0),
-                            new Fault("provider-b", Duration.ofMillis(1_800), Duration.ofMillis(2_000), 1, 1.0))));
+                            new Fault("provider-b", Duration.ofMillis(1_800), Duration.ofMillis(2_000), 1, 1.0))),
+            new Load("900/s, everyone degrades gradually: failures 0% → 60% from 0.5 s to 2 s, then stop", e -> e * 900 / 1_000_000_000L,
+                    ramp(List.of("provider-a", "provider-b", "provider-c"), 500, 2_000, 1, 1, 0, 0.6)),
+            new Load("900/s, B slows gradually: 1x → 5x from 0.5 s to 2 s, then normal", e -> e * 900 / 1_000_000_000L,
+                    ramp(List.of("provider-b"), 500, 2_000, 1, 5, 0.005, 0.005)),
+            new Load("900/s, everyone flickers: fails 50% for 100 ms every 300 ms from 0.5 s to 2.5 s", e -> e * 900 / 1_000_000_000L,
+                    flicker(List.of("provider-a", "provider-b", "provider-c"), 500, 2_500, 100, 300, 0.5)));
+
+    // A fault that changes gradually: 100 ms windows from fromMs to untilMs, latency and failures moving in a straight line
+    private static List<Fault> ramp(List<String> providers, long fromMs, long untilMs, double startFactor, double endFactor, double startFailures, double endFailures) {
+        
+        List<Fault> faults = new ArrayList<>();
+        
+        int steps = (int) ((untilMs - fromMs) / 100);
+        
+        // The latency and failure rate change in a straight line over the run, so each 100 ms window is a step
+        for (int i = 0; i < steps; i++) {
+            double t = (i + 1.0) / steps;
+            for (String provider : providers) {
+                faults.add(new Fault(provider, Duration.ofMillis(fromMs + i * 100), Duration.ofMillis(fromMs + (i + 1) * 100), startFactor + t * (endFactor - startFactor), startFailures + t * (endFailures - startFailures)));
+            }
+        }
+        return faults;
+    }
+
+    // A fault that comes and goes: failing for onMs at the start of every everyMs, from fromMs to untilMs
+    private static List<Fault> flicker(List<String> providers, long fromMs, long untilMs, long onMs, long everyMs, double failures) {
+        List<Fault> faults = new ArrayList<>();
+        
+        // Every 100 ms window from fromMs to untilMs, each provider is failing for onMs at the start of the window
+        for (long start = fromMs; start < untilMs; start += everyMs) {
+            for (String provider : providers) {
+                faults.add(new Fault(provider, Duration.ofMillis(start), Duration.ofMillis(start + onMs), 1, failures));
+            }
+        }
+        return faults;
+    }
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double stillUnknown, double sendsPerCharge) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
 
     public static void main(String[] args) throws Exception {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
@@ -198,7 +233,7 @@ public class Main {
         if (setup.reconcile()) {
             service.reconcile(System.nanoTime() + Duration.ofSeconds(5).toNanos());
         }
-        return measure(providers, routed, service.openUnknowns());
+        return measure(providers, routed, service.openUnknowns(), controller.decisions());
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
@@ -209,7 +244,7 @@ public class Main {
     // Send charges on the load's schedule for one run, letting the router pick each one's provider
     private static List<Routed> sendLoad(ChargeService service, Load load, List<SimulatedProvider> providers) throws Exception {
         List<Future<Routed>> futures = new ArrayList<>();
-        Set<SimulatedProvider> degraded = new HashSet<>();
+        Map<SimulatedProvider, Fault> degraded = new HashMap<>(); // the fault each provider is in right now
 
         // Use a virtual thread executor so that we can have many threads without using many OS threads
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -240,15 +275,16 @@ public class Main {
         return routed;
     }
 
-    // Puts each provider in the condition its faults call for at this moment; `degraded` remembers who to put back to normal
-    private static void applyFaults(Load load, List<SimulatedProvider> providers, Set<SimulatedProvider> degraded, long elapsedNanos) {
+    // Puts each provider in the condition its faults call for at this moment; `current` remembers which fault, so ramps step through
+    private static void applyFaults(Load load, List<SimulatedProvider> providers, Map<SimulatedProvider, Fault> current, long elapsedNanos) {
         for (SimulatedProvider provider : providers) {
             Fault active = load.faults().stream()
                     .filter(f -> f.provider().equals(provider.getId()) && f.activeAt(elapsedNanos))
                     .findFirst().orElse(null);
-            if (active != null && degraded.add(provider)) {
-                provider.degrade(active.latencyFactor(), active.failureRate()); // the fault starts
-            } else if (active == null && degraded.remove(provider)) {
+            if (active != null && !active.equals(current.get(provider))) {
+                provider.degrade(active.latencyFactor(), active.failureRate()); // a fault starts, or the next step of a ramp
+                current.put(provider, active);
+            } else if (active == null && current.remove(provider) != null) {
                 provider.recover();                                              // the fault ends
             }
         }
@@ -262,7 +298,7 @@ public class Main {
     }
 
     // Compares what the caller saw with what the providers' books say actually happened
-    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed, int stillUnknown) {
+    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed, int stillUnknown, List<Controller.Decision> decisions) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
@@ -290,8 +326,9 @@ public class Main {
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
                 stillUnknown, // UNKNOWNs nobody has settled: without the reconciler, all of them until a client asks
-                // How many requests reached a provider per charge: 1.0 = no retries or spillover; above that is amplification
-                total == 0 ? 0 : (double) providers.stream().mapToInt(SimulatedProvider::requestsReceived).sum() / total);
+                // Stability: how often systemic mode switched, and when it first came on (ticks are 100 ms from the start; -1 = never)
+                decisions.stream().filter(d -> d.change().startsWith("systemic mode")).count(),
+                decisions.stream().filter(d -> d.change().startsWith("systemic mode on")).mapToLong(d -> d.tick() * 100).findFirst().orElse(-1));
     }
 
     // Share of this priority's charges that were rejected
@@ -304,15 +341,15 @@ public class Main {
     // One table per load: a row per mode, each cell the median and the range over the repeats
     private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "still unknown", "sends/charge");
+        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n",
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
 
         for (Setup setup : SETUPS) {
             List<Metrics> runs = results.get(setup);
-            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n", setup.label(),
+            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n", setup.label(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
-                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::sendsPerCharge, "%.2f"));
+                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::modeSwitches, "%.0f"), spread(runs, Metrics::onAtMs, "%.0f"));
         }
     }
 
