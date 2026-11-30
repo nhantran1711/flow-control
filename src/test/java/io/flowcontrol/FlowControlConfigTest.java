@@ -64,6 +64,18 @@ class FlowControlConfigTest {
         assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ofMillis(60), Duration.ofMillis(50), 100));
     }
 
+    // Reconciliation waits 100 ms, then doubles, capped at 2 s
+    @Test
+    void reconcileIntervalsDoubleUpToTheMaximum() {
+        FlowControlConfig.Reconcile r = FlowControlConfig.Reconcile.DEFAULT;
+
+        assertEquals(Duration.ofMillis(100), r.interval(0));
+        assertEquals(Duration.ofMillis(200), r.interval(1));
+        assertEquals(Duration.ofMillis(1_600), r.interval(4));
+        assertEquals(Duration.ofSeconds(2), r.interval(5));
+        assertEquals(Duration.ofSeconds(2), r.interval(50), "no overflow");
+    }
+
     // Load-aware routers are weighted by slots, the rest by rate
     @Test
     void weightSuitsTheRouter() {
