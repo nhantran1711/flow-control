@@ -59,6 +59,12 @@ public class PacedQueue {
 
     // Waits for a token until deadlineNanos (a System.nanoTime() value); false if refused, bumped, or the deadline passes
     public boolean await(long deadlineNanos, Priority priority) throws InterruptedException {
+
+        // Already too late (e.g. after spilling over with little time left): refuse before even the fast path, never send it
+        if (deadlineNanos - System.nanoTime() <= 0) {
+            return false;
+        }
+
         lock.lock();
         try {
             // 1. Fast path: nobody waiting ahead of us and a token is there
