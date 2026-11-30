@@ -1,7 +1,9 @@
 package io.flowcontrol;
 
 import io.flowcontrol.control.Controller;
+import io.flowcontrol.engine.AttemptStore;
 import io.flowcontrol.engine.ChargeService;
+import io.flowcontrol.engine.RedisAttemptStore;
 import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.provider.HttpProvider;
 import io.flowcontrol.provider.Provider;
@@ -14,10 +16,12 @@ import java.util.List;
 import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 /** Creates the shared providers and router from the `flowcontrol` settings in application.yml. */
 @Configuration
@@ -174,6 +178,21 @@ public class FlowControlConfig {
         }
 
         return new Providers(List.copyOf(all), breakers);
+    }
+
+    // flowcontrol.idempotency-store: memory (default) keeps keys in this process; redis shares them across instances and restarts
+    @Bean
+    @ConditionalOnProperty(name = "flowcontrol.idempotency-store", havingValue = "memory", matchIfMissing = true)
+    AttemptStore memoryAttemptStore() {
+        log.info("Idempotency records: in memory (this instance only, lost on restart)");
+        return new AttemptStore.InMemory();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "flowcontrol.idempotency-store", havingValue = "redis")
+    AttemptStore redisAttemptStore(StringRedisTemplate redis, Providers providers) {
+        log.info("Idempotency records: in Redis (shared by every instance)");
+        return new RedisAttemptStore(redis, providers.all());
     }
 
     // The router named in flowcontrol.routing, weighted to suit it (settings and providers are in the same order)
