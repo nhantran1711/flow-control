@@ -13,6 +13,7 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -50,16 +51,16 @@ public class Main {
     // What happens to traffic over a provider's capacity: none (week 1), reject at 100% (step 11) or 90%, or week 2's queue + priority
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
-    // One row of the benchmark: which router, and how overload is handled
-    private record Setup(String label, Router.Strategy routing, Shedding shedding) {}
+    // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge) {}
 
-    // Week 1's baseline, then week 2's queue under each router, so only the router changes between those rows
+    // Step 18's best, then the load-aware routers with live stats and with stats refreshed every 100 ms (as several router instances sharing numbers would see them)
     private static final List<Setup> SETUPS = List.of(
-            new Setup("week 1: round robin, no limits", Router.Strategy.ROUND_ROBIN, Shedding.NONE),
-            new Setup("round robin + queue", Router.Strategy.ROUND_ROBIN, Shedding.QUEUE),
-            new Setup("random + queue", Router.Strategy.RANDOM, Shedding.QUEUE),
-            new Setup("weighted random + queue", Router.Strategy.WEIGHTED_RANDOM, Shedding.QUEUE),
-            new Setup("smooth weighted + queue", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE));
+            new Setup("smooth weighted + queue", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO),
+            new Setup("least loaded, live", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ZERO),
+            new Setup("power of two, live", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO),
+            new Setup("least loaded, 100 ms old", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ofMillis(100)),
+            new Setup("power of two, 100 ms old", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ofMillis(100)));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy) {}
@@ -106,9 +107,10 @@ public class Main {
                 case NONE -> provider;
                 case REJECT -> provider.limitedTo(spec.capacityPerSecond());
                 case REJECT_90 -> provider.limitedTo(spec.queueRatePerSecond());
-                case QUEUE -> provider.queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime());
+                case QUEUE -> provider.measured().queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime()); // as in the server
             };
-            routes.add(new Router.Weighted(route, spec.capacityPerSecond())); // weighted by capacity, as in the server
+            Provider seen = setup.statsAge().isPositive() ? new StaleStats(route, setup.statsAge()) : route;
+            routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT))); // weighted to suit the router, as in the server
         }
         Router router = Router.create(setup.routing(), routes);
 
@@ -142,10 +144,13 @@ public class Main {
                 // Catch up to the schedule, then check again in about a millisecond
                 long due = load.arrivedBy().applyAsLong(elapsed);
                 while (futures.size() < due) {
-                    Provider provider = router.pick();
                     Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
-                    futures.add(executor.submit(
-                            () -> new Routed(provider, priority, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT, priority)))); // a new payment, $10.00
+
+                    // Pick on the charge's own thread, just before charging, as the server does; picking here would decide a whole burst before any of it shows up in the stats
+                    futures.add(executor.submit(() -> {
+                        Provider provider = router.pick();
+                        return new Routed(provider, priority, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT, priority)); // a new payment, $10.00
+                    }));
                 }
                 Thread.sleep(1);
             }
@@ -226,6 +231,39 @@ public class Main {
 
     private static double percent(long part, long whole) {
         return whole == 0 ? 0 : 100.0 * part / whole;
+    }
+
+    // Shows routers a provider's stats as they were up to `age` ago, the way a shared snapshot would; everything else passes straight through
+    private static final class StaleStats implements Provider {
+        private final Provider delegate;
+        private final long ageNanos;
+        private Stats snapshot = Stats.NONE;
+        private long takenAt = Long.MIN_VALUE;
+
+        StaleStats(Provider delegate, Duration age) {
+            this.delegate = delegate;
+            this.ageNanos = age.toNanos();
+        }
+
+        @Override public String getId() { return delegate.getId(); }
+        @Override public ChargeResult charge(String key, long amountCents, Duration timeout) throws InterruptedException {
+            return delegate.charge(key, amountCents, timeout);
+        }
+        @Override public ChargeResult charge(String key, long amountCents, Duration timeout, Priority priority) throws InterruptedException {
+            return delegate.charge(key, amountCents, timeout, priority);
+        }
+        @Override public Optional<ChargeResult> lookup(String key) { return delegate.lookup(key); }
+        @Override public void close() { delegate.close(); }
+
+        @Override
+        public synchronized Stats stats() {
+            long now = System.nanoTime();
+            if (now - takenAt >= ageNanos) {
+                snapshot = delegate.stats();
+                takenAt = now;
+            }
+            return snapshot;
+        }
     }
 
     // Nearest-rank percentile of sorted latencies in milliseconds, or 0 if there are none
