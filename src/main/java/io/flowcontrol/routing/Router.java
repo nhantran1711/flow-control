@@ -1,6 +1,7 @@
 package io.flowcontrol.routing;
 
 import io.flowcontrol.provider.Provider;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
@@ -18,15 +19,31 @@ public interface Router {
     /** Picks the provider for the next charge. */
     Provider pick();
 
-    /** A provider and its share of the traffic, e.g. its capacity per second. */
-    record Weighted(Provider provider, int weight) {
+    /** A provider, its share of the traffic (e.g. its capacity per second), and what it charges per payment. */
+    record Weighted(Provider provider, int weight, double feePercent) {
 
         public Weighted {
             if (weight < 1) {
                 throw new IllegalArgumentException("weight must be at least 1, was " + weight + " for " + provider.getId());
             }
+            if (feePercent < 0) {
+                throw new IllegalArgumentException("fee cannot be negative for " + provider.getId());
+            }
+        }
+
+        // For routers that don't care about cost
+        public Weighted(Provider provider, int weight) {
+            this(provider, weight, 0);
         }
     }
+
+    /** How much each part of the score counts; each part is a plain number of about 0 to 1, so the weights compare like with like. */
+    record ScoreWeights(double latency, double errors, double cost, double congestion) {
+
+        // Errors count 4x, so a provider failing half its charges (2.0) loses even to a healthy one that's nearly full (congestion ≈ 1)
+        public static final ScoreWeights DEFAULT = new ScoreWeights(1, 4, 0.5, 1);
+    }
+
 
     /** The routers to choose from in config, e.g. {@code flowcontrol.routing: smooth-weighted}. */
     enum Strategy {
@@ -147,6 +164,40 @@ public interface Router {
             Weighted x = choices.get(first), y = choices.get(second);
             return (load(x) <= load(y) ? x : y).provider();
         };
+    }
+
+    // Adaptive: two random providers, the lower score goes; 5% of picks explore at random so no provider's numbers go stale
+    static Router scored(List<Weighted> providers, ScoreWeights weights, Duration timeout) {
+        List<Weighted> choices = copyOfNonEmpty(providers);
+        double maxFee = choices.stream().mapToDouble(Weighted::feePercent).max().orElse(0);
+        double explore = 0.05; // share of picks that go to a random provider, so every provider keeps getting measured
+        if (choices.size() == 1) {
+            return () -> choices.getFirst().provider();
+        }
+        return () -> {
+            ThreadLocalRandom random = ThreadLocalRandom.current();
+            if (random.nextDouble() < explore) {
+                return choices.get(random.nextInt(choices.size())).provider();
+            }
+            int first = random.nextInt(choices.size());
+            int second = random.nextInt(choices.size() - 1);
+            if (second >= first) {
+                second++;
+            }
+            Weighted x = choices.get(first), y = choices.get(second);
+            return (score(x, weights, timeout, maxFee) <= score(y, weights, timeout, maxFee) ? x : y).provider();
+        };
+    }
+
+    // Lower is better: latency as a share of the caller's timeout, error rate, fee relative to the dearest, and how full it is
+    static double score(Weighted candidate, ScoreWeights weights, Duration timeout, double maxFee) {
+        Provider.Stats stats = candidate.provider().stats();
+        double latency = (double) stats.latency().toNanos() / timeout.toNanos(); // 0 until measured, so a new provider gets tried
+        double cost = maxFee > 0 ? candidate.feePercent() / maxFee : 0;
+        return weights.latency() * latency
+                + weights.errors() * stats.errorRate()
+                + weights.cost() * cost
+                + weights.congestion() * load(candidate);
     }
 
     // How full a provider would be with one more request: (in flight + queued + 1) / weight, where weight = what it can hold.
