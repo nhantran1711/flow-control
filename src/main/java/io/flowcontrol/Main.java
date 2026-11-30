@@ -82,8 +82,8 @@ public class Main {
         return SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), DECLINE_RATE, MAX_QUEUE_WAIT);
     }
 
-    // Send charges at the given rate for the given duration, letting the router pick each one's provider
-    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration duration) throws Exception {
+    // Send charges at the given rate for the given duration, letting the router pick each one's provider; bursty if burstEvery > 0
+    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration burstEvery, Duration duration) throws Exception {
 
         // How many charges to send in total
         long totalCharges = ratePerSecond * duration.toSeconds();
@@ -97,6 +97,12 @@ public class Main {
                 // How many charges should have started by now, if they arrived exactly on schedule
                 long elapsedNanos = System.nanoTime() - start;
                 long due = Math.min(totalCharges, elapsedNanos * ratePerSecond / 1_000_000_000L);
+
+                // Bursty: a whole burst's worth is due at the start of each burst period, instead of spread evenly
+                if (burstEvery.isPositive()) {
+                    long bursts = elapsedNanos / burstEvery.toNanos() + 1;
+                    due = Math.min(totalCharges, bursts * ratePerSecond * burstEvery.toNanos() / 1_000_000_000L);
+                }
 
                 // Catch up to the schedule, then check again in about a millisecond
                 while (futures.size() < due) {
@@ -118,9 +124,10 @@ public class Main {
     }
 
     // Prints one row per provider plus a total, comparing what the caller saw with what was actually charged
-    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration duration, boolean limited, List<Routed> routed) {
-        System.out.printf("Load of %,d req/s for %d s, round robin, timeout %d ms, %s: %,d charges%n",
-                ratePerSecond, duration.toSeconds(), TIMEOUT.toMillis(), limited ? "LIMITED to capacity" : "no limits", routed.size());
+    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode, List<Routed> routed) {
+        String shape = burstEvery.isPositive() ? "in bursts every " + burstEvery.toMillis() + " ms" : "steady";
+        System.out.printf("Load of %,d req/s %s for %d s, round robin, timeout %d ms, %s: %,d charges%n",
+                ratePerSecond, shape, duration.toSeconds(), TIMEOUT.toMillis(), mode.label, routed.size());
         System.out.printf("  %-11s %7s %9s %8s %7s %7s  %s%n",
                 "provider", "sent", "rejected", "unknown", "P50", "P99", "charged without caller knowing");
 
