@@ -85,7 +85,7 @@ public class BatchQueue {
         }
     }
 
-    // Up to 100 records at a time, charged side by side on virtual threads; returning commits their offsets, throwing gets them delivered again
+    // Up to max-poll-records at a time, charged side by side on virtual threads; returning commits their offsets, throwing gets them delivered again
     @KafkaListener(topics = TOPIC, groupId = "flowcontrol-batch", batch = "true", concurrency = "3")
     void consume(List<String> values) throws Exception {
         List<Future<?>> done = new ArrayList<>();
