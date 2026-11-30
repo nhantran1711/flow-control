@@ -10,8 +10,10 @@ import io.flowcontrol.provider.Provider;
 import io.flowcontrol.routing.Router;
 import java.io.Serial;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Service;
 
@@ -70,6 +72,7 @@ public class ChargeService {
 
     private final Router router;
     private final Duration timeout;
+    private final boolean spillover;
 
     // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
     private static final int MAX_TRACKED_MERCHANTS = 10_000;
@@ -81,6 +84,7 @@ public class ChargeService {
     public ChargeService(Router router, FlowControlConfig.Settings settings) {
         this.router = router;
         this.timeout = settings.timeout();
+        this.spillover = settings.spillover();
         this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
         this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
@@ -109,24 +113,49 @@ public class ChargeService {
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }
 
-        // 4. We own the key: charge
+        // 4. We own the key: charge, spilling over to another provider if this one refuses for capacity
+        long start = System.nanoTime();
+        Set<Provider> tried = new HashSet<>();
         ChargeResult result;
-        try {
-            result = provider.charge(id.forProvider(), amountCents, timeout, priority);
-        } catch (InterruptedException | RuntimeException e) {
-            // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
-            attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
-            throw e;
+        while (true) {
+            tried.add(provider);
+            Duration left = timeout.minusNanos(System.nanoTime() - start); // every provider shares the caller's one timeout
+            try {
+                result = provider.charge(id.forProvider(), amountCents, left, priority);
+            } catch (InterruptedException | RuntimeException e) {
+                // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
+                attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
+                throw e;
+            }
+
+            // Spillover only after REJECTED (refused for capacity, nothing charged); never after FAILED (a retry) or UNKNOWN (maybe charged)
+            Provider next = spillover && result.outcome() == ChargeOutcome.REJECTED && timeLeft(start) ? router.pickOther(tried) : null;
+            if (next == null) {
+                break;
+            }
+
+            // Record the move before sending, so a lookup always asks the provider that has the request
+            Attempt moved = new Attempt(amountCents, next, null);
+            attempts.replace(id, sent, moved);
+            sent = moved;
+            provider = next;
         }
+
+        // The caller waited for every provider tried, not just the last one
+        result = new ChargeResult(result.outcome(), result.reference(), Duration.ofNanos(System.nanoTime() - start));
 
         // 5. Nothing charged: free the key so a retry can try again. Otherwise remember the result for retries
         if (result.outcome().nothingCharged()) {
-            attempts.remove(id);
+            attempts.remove(id, sent);
         } else {
             attempts.put(id, sent.withResult(result));
         }
 
         return toCharge(sent.withResult(result), false);
+    }
+
+    private boolean timeLeft(long startNanos) {
+        return System.nanoTime() - startNanos < timeout.toNanos();
     }
 
     // How long a throttled merchant should wait before trying again: until both its own and the global limit allow it
