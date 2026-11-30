@@ -9,6 +9,7 @@ import io.flowcontrol.FlowControlConfig.ProviderSpec;
 import io.flowcontrol.FlowControlConfig.Settings;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
+import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.CapacityGate;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
@@ -268,6 +269,17 @@ class ChargeServiceTest {
         assertEquals(provider.sentKeys.get(0), provider.lookedUpKey);
     }
 
+    // The priority reaches the provider, where its queue uses it; with none given it's interactive
+    @Test
+    void priorityIsPassedToTheProvider() throws InterruptedException {
+        provider.answers(approved("ref-1"), approved("ref-2"));
+
+        service.charge(MERCHANT, "k1", AMOUNT, Priority.BATCH);
+        assertEquals(Priority.BATCH, provider.lastPriority);
+        service.charge(MERCHANT, "k2", AMOUNT);
+        assertEquals(Priority.INTERACTIVE, provider.lastPriority);
+    }
+
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
@@ -301,6 +313,7 @@ class ChargeServiceTest {
         private volatile int charges = 0;
         private final List<String> sentKeys = new CopyOnWriteArrayList<>(); // keys the provider saw
         private volatile String lookedUpKey;
+        private volatile Priority lastPriority; // what the service passed on
 
         FakeProvider() {
             super("fake", Duration.ZERO, 0, 0, new CapacityGate(1, 0, Duration.ZERO));
@@ -319,6 +332,12 @@ class ChargeServiceTest {
                 next = answers.remove(); // throws if a test charges more often than it scripted
             }
             return next.call();
+        }
+
+        @Override
+        public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout, Priority priority) throws InterruptedException {
+            lastPriority = priority;
+            return charge(idempotencyKey, amountCents, timeout);
         }
 
         @Override
