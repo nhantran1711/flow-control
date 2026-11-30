@@ -3,10 +3,9 @@ package io.flowcontrol.engine;
 import io.flowcontrol.FlowControlConfig;
 import io.flowcontrol.engine.AttemptStore.Attempt;
 import io.flowcontrol.engine.AttemptStore.Key;
-import io.flowcontrol.limit.KeyedLimiter;
+import io.flowcontrol.limit.Admission;
 import io.flowcontrol.limit.RetryBudget;
 import io.flowcontrol.limit.Priority;
-import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
@@ -80,29 +79,24 @@ public class ChargeService {
     private static final Duration LEASE = Duration.ofSeconds(5);
     private static final Logger log = LoggerFactory.getLogger(ChargeService.class);
 
-    // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
-    private static final int MAX_TRACKED_MERCHANTS = 10_000;
-
-    // Caps new charges across the whole API, and per merchant; replays and status checks never spend from them
-    private final TokenBucket globalLimit;
-    private final KeyedLimiter merchantLimits;
+    // Caps new charges per merchant and across the whole API (this instance's, or shared in Redis); replays and status checks never spend from them
+    private final Admission admission;
 
     // Remembers keys in this process only (the tests and the benchmark)
     public ChargeService(Router router, FlowControlConfig.Settings settings) {
-        this(router, settings, new AttemptStore.InMemory());
+        this(router, settings, new AttemptStore.InMemory(), new Admission.Local(settings.globalLimitPerSecond(), settings.merchantLimitPerSecond()));
     }
 
-    @Autowired // the server's constructor: the store comes from FlowControlConfig (flowcontrol.idempotency-store)
-    public ChargeService(Router router, FlowControlConfig.Settings settings, AttemptStore attempts) {
+    @Autowired // the server's constructor: store and limits come from FlowControlConfig (flowcontrol.idempotency-store, limit-store)
+    public ChargeService(Router router, FlowControlConfig.Settings settings, AttemptStore attempts, Admission admission) {
         this.attempts = attempts;
+        this.admission = admission;
         this.router = router;
         this.timeout = settings.timeout();
         this.spillover = settings.spillover();
         this.retry = settings.retry();
         this.retryBudget = new RetryBudget(retry.budget(), 10);
         this.reconcileSettings = settings.reconcile();
-        this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
-        this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
 
     // A charge with no priority given is treated as a customer waiting at checkout
@@ -124,7 +118,7 @@ public class ChargeService {
         }
 
         // 3. Check the rate limits: if either is full, free the key and return THROTTLED
-        if (!merchantLimits.tryAcquire(merchant) || !globalLimit.tryAcquire()) {
+        if (!admission.tryAcquire(merchant)) {
             attempts.remove(id, sent);
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }
@@ -211,14 +205,7 @@ public class ChargeService {
 
     // How long a throttled merchant should wait before trying again: until both its own and the global limit allow it
     public Duration retryAfter(String merchant) {
-
-        // 1. How long until this merchant's bucket has a token, or zero if it isn't tracked (it would get a full bucket)
-        Duration own = merchantLimits.timeUntilNextToken(merchant);
-
-        // 2. How long until the global bucket has a token, or zero if it isn't tracked (it would get a full bucket)
-        Duration global = globalLimit.timeUntilNextToken();
-
-        return own.compareTo(global) > 0 ? own : global;
+        return admission.retryAfter(merchant);
     }
 
     // Every 50 ms in the server (@EnableScheduling): settles what it can, on the store's clock (shared by every instance)
