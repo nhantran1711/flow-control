@@ -4,6 +4,7 @@ import io.flowcontrol.provider.Provider;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -18,6 +19,17 @@ public interface Router {
 
     /** Picks the provider for the next charge. */
     Provider pick();
+
+    // For spillover: a provider not tried yet, or null if picking a few more times only finds tried ones (cheap, and works for every router)
+    default Provider pickOther(Set<Provider> tried) {
+        for (int i = 0; i < 10; i++) {
+            Provider candidate = pick();
+            if (!tried.contains(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
 
     /** A provider, its share of the traffic (e.g. its capacity per second), what it charges per payment, and its normal latency when healthy. */
     record Weighted(Provider provider, int weight, double feePercent, Duration normalLatency) {
