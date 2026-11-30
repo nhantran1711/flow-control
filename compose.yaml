@@ -17,6 +17,10 @@ services:
     environment:
       FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
     ports: ["8080:8080"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
+      interval: 2s
+      retries: 30
     depends_on:
       simulator:
         condition: service_healthy # don't start sending charges before the providers answer
