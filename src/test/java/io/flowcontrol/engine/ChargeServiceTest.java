@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.FlowControlConfig.Retry;
 import io.flowcontrol.FlowControlConfig.Settings;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
@@ -360,6 +361,100 @@ class ChargeServiceTest {
         assertEquals(1, provider.charges);
     }
 
+    private static final Retry TWO_RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
+
+    // A FAILED charge charged nothing, so it's tried again on another provider, with the same key; even a router that
+    // prefers the one that failed (it offers it twice in every three) must not send the retry back there
+    @Test
+    void failedChargeIsRetriedOnAnotherProvider() throws InterruptedException {
+        List<Provider> prefersFirst = List.of(provider, provider, second);
+        AtomicInteger next = new AtomicInteger();
+        ChargeService retrying = new ChargeService(() -> prefersFirst.get(next.getAndIncrement() % 3), settings(1_000, 1_000, true, TWO_RETRIES));
+        provider.answers(result(ChargeOutcome.FAILED, null));
+        second.answers(approved("ref-2"));
+
+        Charge charge = retrying.charge(MERCHANT, KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.APPROVED, charge.outcome());
+        assertEquals("fake-2", charge.provider());
+        assertEquals(provider.sentKeys, second.sentKeys, "the same idempotency key at both");
+        assertEquals(1, provider.charges, "the retry didn't go back to the provider that failed");
+    }
+
+    // The retry waits a backoff first: at least half of the 10 ms base before the first retry
+    @Test
+    void retryWaitsABackoffFirst() throws InterruptedException {
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, TWO_RETRIES));
+        provider.answers(result(ChargeOutcome.FAILED, null));
+        second.answers(approved("ref-2"));
+
+        long start = System.nanoTime();
+        retrying.charge(MERCHANT, KEY, AMOUNT);
+        assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(5), "waited 5-10 ms before retrying");
+    }
+
+    // With retries off (the default here), FAILED is the answer
+    @Test
+    void noRetryWhenSwitchedOff() throws InterruptedException {
+        ChargeService plain = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(result(ChargeOutcome.FAILED, null));
+
+        assertEquals(ChargeOutcome.FAILED, plain.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
+    // An UNKNOWN is never retried, retries on or off: it may already be charged
+    @Test
+    void unknownIsNeverRetried() throws InterruptedException {
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, TWO_RETRIES));
+        provider.answers(unknown());
+
+        assertEquals(ChargeOutcome.UNKNOWN, retrying.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
+    // When every provider has failed, the answer is FAILED and each was tried once
+    @Test
+    void givesUpWhenEveryProviderFails() throws InterruptedException {
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, TWO_RETRIES));
+        provider.answers(result(ChargeOutcome.FAILED, null));
+        second.answers(result(ChargeOutcome.FAILED, null));
+
+        assertEquals(ChargeOutcome.FAILED, retrying.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(1, provider.charges);
+        assertEquals(1, second.charges);
+        assertTrue(retrying.status(MERCHANT, KEY).isEmpty(), "nothing charged, so the key is free");
+    }
+
+    // With everything failing, the budget keeps retries near 10% of charges: 40 charges retry about 10 + 4 times, not 40
+    @Test
+    void budgetCapsRetriesWhenEverythingFails() throws InterruptedException {
+        Retry budgeted = new Retry(2, Duration.ofMillis(1), Duration.ofMillis(1), 0.1);
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, budgeted));
+        for (int i = 0; i < 40; i++) {
+            provider.answers(result(ChargeOutcome.FAILED, null));
+            second.answers(result(ChargeOutcome.FAILED, null));
+        }
+
+        for (int i = 0; i < 40; i++) {
+            turn.set(0); // always start at the first provider, so every retry goes to the second
+            assertEquals(ChargeOutcome.FAILED, retrying.charge(MERCHANT, "k" + i, AMOUNT).outcome());
+        }
+        assertEquals(40, provider.charges);
+        assertTrue(second.charges >= 12 && second.charges <= 14, "10 saved + 40 x 0.1 earned, was " + second.charges);
+    }
+
+    // No retry if the wait wouldn't fit in what's left: it fails at 180 ms (70 left), but the wait is 100-200 ms
+    @Test
+    void noRetryWithoutTimeForIt() throws InterruptedException {
+        Retry slowBackoff = new Retry(2, Duration.ofMillis(200), Duration.ofMillis(400), 100);
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, slowBackoff));
+        provider.answers(() -> { Thread.sleep(180); return result(ChargeOutcome.FAILED, null).call(); });
+
+        assertEquals(ChargeOutcome.FAILED, retrying.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
     // FAILED and UNKNOWN never spill: a failure is a retry decision (week 4), and an UNKNOWN may already be charged
     @Test
     void failedAndUnknownNeverSpill() throws InterruptedException {
@@ -486,7 +581,11 @@ class ChargeServiceTest {
     }
 
     private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond, boolean spillover) {
-        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover,
+        return settings(globalLimitPerSecond, merchantLimitPerSecond, spillover, Retry.NONE);
+    }
+
+    private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond, boolean spillover, Retry retry) {
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover, retry,
                 List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0, 0)));
     }
 }
