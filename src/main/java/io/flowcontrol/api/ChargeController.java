@@ -1,11 +1,14 @@
 package io.flowcontrol.api;
 
+import io.flowcontrol.engine.BatchQueue;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
 import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.ChargeOutcome;
 import java.time.Duration;
+import java.util.Optional;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -35,15 +38,20 @@ public class ChargeController {
     /** The JSON answer: what happened, where, and how long the caller waited. */
     public record ChargeResponse(ChargeOutcome outcome, String provider, String reference, long latencyMs) {}
 
+    /** The answer to a batch charge accepted into the queue: check later with GET /charges/{key}. */
+    public record Queued(String status, String key) {}
+
     private final ChargeService chargeService;
+    private final ObjectProvider<BatchQueue> batchQueue; // there only when flowcontrol.batch-queue is kafka
 
     // Constructor injection: Spring passes in the beans, so the fields can stay final
-    public ChargeController(ChargeService chargeService) {
+    public ChargeController(ChargeService chargeService, ObjectProvider<BatchQueue> batchQueue) {
         this.chargeService = chargeService;
+        this.batchQueue = batchQueue;
     }
 
     @PostMapping
-    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key,
+    public ResponseEntity<?> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key,
                                                  @RequestHeader(value = "Payment-Priority", defaultValue = "interactive") String priority,
                                                  @RequestBody ChargeRequest request) throws InterruptedException {
 
@@ -64,9 +72,26 @@ public class ChargeController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Payment-Priority must be interactive or batch");
         }
 
-        // The service routes and charges, or replays the stored result if this key was seen before
-        Charge charge = chargeService.charge(merchant, key, request.amountCents(), urgency);
+        // Batch with a queue: answer from the record if the key is known, else queue it (202) for the consumers to charge
+        BatchQueue queue = batchQueue.getIfAvailable();
+        if (urgency == Priority.BATCH && queue != null) {
+            Optional<Charge> known = chargeService.status(merchant, key);
+            if (known.isPresent()) {
+                return respond(merchant, known.get());
+            }
+            if (!queue.enqueue(merchant, key, request.amountCents())) {
+                ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, "batch queue unavailable; retry with the same key");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, "1").body(problem);
+            }
+            return ResponseEntity.accepted().body(new Queued("QUEUED", key));
+        }
 
+        // The service routes and charges, or replays the stored result if this key was seen before
+        return respond(merchant, chargeService.charge(merchant, key, request.amountCents(), urgency));
+    }
+
+    // The status code tells the client what to do; Idempotent-Replayed says whether it's a stored answer
+    private ResponseEntity<ChargeResponse> respond(String merchant, Charge charge) {
         ResponseEntity.BodyBuilder response = ResponseEntity.status(statusFor(charge.outcome()))
                 .header("Idempotent-Replayed", String.valueOf(charge.replayed()));
 
