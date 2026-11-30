@@ -3,6 +3,7 @@ package io.flowcontrol;
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
 import io.flowcontrol.FlowControlConfig.Retry;
 import io.flowcontrol.FlowControlConfig.Settings;
+import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.limit.Priority;
@@ -59,18 +60,20 @@ public class Main {
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, boolean breaker, Retry retry) {}
+    // Circuit breakers: none, each deciding alone (step 25), or as one group that never opens them all (step 27b)
+    private enum Breakers { NONE, ALONE, GROUP }
+
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, Breakers breakers, Retry retry) {}
 
     // Step 26's retries (up to 2, waiting 5-10 ms then 10-20 ms) without a budget worth the name, and with step 27's 10% budget
     private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
     private static final Retry BUDGETED = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 0.1);
 
-    // One change per row, all scored + spill: no retries, retries without a budget, with the 10% budget, then with the breaker too
+    // All scored + spill + budgeted retries; only the breakers change: none, each alone, or grouped
     private static final List<Setup> SETUPS = List.of(
-            new Setup("no retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, Retry.NONE),
-            new Setup("retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, RETRIES),
-            new Setup("+ budget", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, BUDGETED),
-            new Setup("+ breaker", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, BUDGETED));
+            new Setup("no breakers", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.NONE, BUDGETED),
+            new Setup("breakers alone", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.ALONE, BUDGETED),
+            new Setup("breakers grouped", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -134,6 +137,7 @@ public class Main {
     // Run one load through the setup's router against fresh providers, so their ledgers only hold this run
     private static Metrics runLoad(Load load, Setup setup) throws Exception {
         List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
+        CircuitBreaker.Group group = new CircuitBreaker.Group(); // only used by the grouped setup
 
         // With limits, each provider sits behind a token bucket at its capacity; excess is refused, or waits while there's time
         List<Router.Weighted> routes = new ArrayList<>();
@@ -146,7 +150,11 @@ public class Main {
                 case REJECT_90 -> provider.limitedTo(spec.queueRatePerSecond());
                 case QUEUE -> provider.measured().queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime()); // as in the server
             };
-            Provider guardedRoute = setup.breaker() ? route.guarded() : route; // the breaker outside the queue, as in the server
+            Provider guardedRoute = switch (setup.breakers()) { // the breaker outside the queue, as in the server
+                case NONE -> route;
+                case ALONE -> route.guarded();
+                case GROUP -> route.guarded(group);
+            };
             Provider seen = setup.statsAge().isPositive() ? new StaleStats(guardedRoute, setup.statsAge()) : guardedRoute;
             routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT), spec.feePercent(), spec.meanLatency())); // as in the server
         }

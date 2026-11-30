@@ -1,7 +1,9 @@
 package io.flowcontrol.limit;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.LongSupplier;
 
@@ -9,6 +11,40 @@ import java.util.function.LongSupplier;
 public class CircuitBreaker {
 
     public enum State { CLOSED, OPEN, HALF_OPEN }
+
+    /** Breakers that cover for each other: one may open only if another in service looks healthy, so a problem everywhere opens none. */
+    public static final class Group {
+        private final List<Double> failureRates = new ArrayList<>(); // each member's latest, as it reports them
+        private final List<Boolean> out = new ArrayList<>();         // open or half-open
+
+        // Members call in with their own lock held; the group never calls back into a breaker, so locks only nest breaker → group
+        private synchronized int join() {
+            failureRates.add(0.0);
+            out.add(false);
+            return failureRates.size() - 1;
+        }
+
+        private synchronized void report(int member, double failureRate) {
+            failureRates.set(member, failureRate);
+        }
+
+        // May this member go out? Only if another in service is clearly healthy (under half the threshold) and can take its traffic;
+        // if the others are failing too, the problem isn't this provider, and cutting it off only removes capacity
+        private synchronized boolean tryLeave(int member, double threshold) {
+            for (int other = 0; other < failureRates.size(); other++) {
+                if (other != member && !out.get(other) && failureRates.get(other) < threshold / 2) {
+                    out.set(member, true);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private synchronized void rejoin(int member) {
+            out.set(member, false);
+            failureRates.set(member, 0.0); // back with a clean window
+        }
+    }
 
     /** Permission for one call; report how it went exactly once. Outcomes from before the last state change are ignored. */
     public final class Permit {
@@ -39,6 +75,8 @@ public class CircuitBreaker {
     private final long openForNanos;
     private final int trialCalls;
     private final LongSupplier clock;
+    private final Group group; // null: this breaker decides alone
+    private final int member;  // our place in the group
 
     // The last `window.length` outcomes in a ring (true = failed), and how many of them are filled in
     private final boolean[] window;
@@ -54,6 +92,11 @@ public class CircuitBreaker {
 
     // Opens when, over the last windowSize calls (at least minCalls of them), failureThreshold or more failed
     public CircuitBreaker(int windowSize, int minCalls, double failureThreshold, Duration openFor, int trialCalls, LongSupplier clock) {
+        this(windowSize, minCalls, failureThreshold, openFor, trialCalls, clock, null);
+    }
+
+    // As part of a group: it won't open if it's the last member still in service
+    public CircuitBreaker(int windowSize, int minCalls, double failureThreshold, Duration openFor, int trialCalls, LongSupplier clock, Group group) {
         
         // Validate the arguments before using them, so a bad breaker can never exist
         if (windowSize < 1)  {
@@ -78,6 +121,8 @@ public class CircuitBreaker {
         this.openForNanos = openFor.toNanos();
         this.trialCalls = trialCalls;
         this.clock = clock;
+        this.group = group;
+        this.member = group != null ? group.join() : -1;
     }
 
     // Uses the real clock
@@ -158,18 +203,28 @@ public class CircuitBreaker {
         next = (next + 1) % window.length;
         filled = Math.min(filled + 1, window.length);
 
+        if (group != null && filled >= minCalls) {
+            group.report(member, (double) failures / filled); // so the group can tell "this provider" from "everything"
+        }
         if (filled >= minCalls && (double) failures / filled >= failureThreshold) {
             trip();
         }
     }
 
     private void trip() {
+        // From closed, the group must agree; a failed trial was already out of service, so it just stays out
+        if (state == State.CLOSED && group != null && !group.tryLeave(member, failureThreshold)) {
+            return; // nobody healthy to take over: keep serving, degraded, rather than remove capacity
+        }
         moveTo(State.OPEN);
         openedAt = clock.getAsLong();
     }
 
     // Every change starts clean: new generation, no trials, and an empty window when (re)closing
     private void moveTo(State newState) {
+        if (newState == State.CLOSED && state != State.CLOSED && group != null) {
+            group.rejoin(member); // back in service, so another member may go out now
+        }
         state = newState;
         generation++;
         trialsGiven = 0;
