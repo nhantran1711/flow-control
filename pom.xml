@@ -41,6 +41,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!-- Spring for Apache Kafka: KafkaTemplate and @KafkaListener for batch charges (step 42). -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
         <!-- JUnit, AssertJ and Spring's test support; "test" scope keeps them out of the runnable jar. -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
