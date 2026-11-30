@@ -35,7 +35,7 @@ class FlowControlConfigTest {
         assertEquals(36, a.slots(Duration.ofMillis(160))); // timeout = service time
     }
 
-    private final FlowControlConfig.Retry retry = new FlowControlConfig.Retry(2, Duration.ofMillis(10), Duration.ofMillis(50));
+    private final FlowControlConfig.Retry retry = new FlowControlConfig.Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
 
     // Backoff doubles each retry: the cap is 10, 20, 40 ms, then stays at the 50 ms maximum
     @Test
@@ -58,9 +58,10 @@ class FlowControlConfigTest {
     // Settings that make no sense are refused
     @Test
     void rejectsImpossibleRetrySettings() {
-        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(-1, Duration.ofMillis(10), Duration.ofMillis(50)));
-        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ZERO, Duration.ofMillis(50)));
-        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ofMillis(60), Duration.ofMillis(50)));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(-1, Duration.ofMillis(10), Duration.ofMillis(50), 100));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ZERO, Duration.ofMillis(50), 100));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ofMillis(10), Duration.ofMillis(50), 0));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ofMillis(60), Duration.ofMillis(50), 100));
     }
 
     // Load-aware routers are weighted by slots, the rest by rate
