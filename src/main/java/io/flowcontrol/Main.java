@@ -1,6 +1,7 @@
 package io.flowcontrol;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.FlowControlConfig.Retry;
 import io.flowcontrol.FlowControlConfig.Settings;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.ChargeService.Charge;
@@ -57,14 +58,17 @@ public class Main {
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, boolean breaker) {}
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, boolean breaker, Retry retry) {}
+
+    // Step 26's retries: up to 2, waiting 5-10 ms then 10-20 ms
+    private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50));
 
     // The breaker on and off, with a router that can't see errors (smooth weighted) and one that can (scored + spill, the default)
     private static final List<Setup> SETUPS = List.of(
-            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, false),
-            new Setup("smooth + breaker", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true),
-            new Setup("scored + spill", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false),
-            new Setup("... + breaker", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true));
+            new Setup("smooth + breaker", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true, Retry.NONE),
+            new Setup("... + retries", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true, RETRIES),
+            new Setup("scored+spill+brk", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, Retry.NONE),
+            new Setup("... + retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, RETRIES));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -96,7 +100,7 @@ public class Main {
                     List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 20, 0.0001))));
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double fee) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double sendsPerCharge) {}
 
     public static void main(String[] args) throws Exception {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
@@ -139,7 +143,7 @@ public class Main {
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
         // The real engine, so spillover and idempotency are part of what's measured; the API's own limits are set out of the way
-        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), SPECS);
+        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), setup.retry(), SPECS);
         ChargeService service = new ChargeService(router, settings);
 
         List<Routed> routed;
@@ -243,15 +247,8 @@ public class Main {
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
                 rejectedPercent(routed, Priority.BATCH),
-                averageFee(routed));
-    }
-
-    // Average fee of the approved charges, in percent: what the routing choice costs
-    private static double averageFee(List<Routed> routed) {
-        return routed.stream()
-                .filter(r -> r.result().outcome() == ChargeOutcome.APPROVED)
-                .mapToDouble(r -> SPECS.stream().filter(s -> s.id().equals(r.providerId())).findFirst().orElseThrow().feePercent())
-                .average().orElse(0);
+                // How many requests reached a provider per charge: 1.0 = no retries or spillover; above that is amplification
+                total == 0 ? 0 : (double) providers.stream().mapToInt(SimulatedProvider::requestsReceived).sum() / total);
     }
 
     // Share of this priority's charges that were rejected
@@ -265,14 +262,14 @@ public class Main {
     private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
         System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected", "avg fee");
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected", "sends/charge");
 
         for (Setup setup : SETUPS) {
             List<Metrics> runs = results.get(setup);
             System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n", setup.label(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
-                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"), spread(runs, Metrics::fee, "%.2f%%"));
+                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"), spread(runs, Metrics::sendsPerCharge, "%.2f"));
         }
     }
 
