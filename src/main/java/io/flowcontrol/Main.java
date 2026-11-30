@@ -161,7 +161,7 @@ public class Main {
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
         // The real engine, so spillover and idempotency are part of what's measured; the API's own limits are set out of the way
-        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), setup.retry(), SPECS);
+        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), setup.retry(), FlowControlConfig.Reconcile.DEFAULT, SPECS);
         ChargeService service = new ChargeService(router, settings);
 
         List<Routed> routed;
