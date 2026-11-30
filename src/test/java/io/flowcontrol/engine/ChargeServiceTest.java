@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.FlowControlConfig.Reconcile;
 import io.flowcontrol.FlowControlConfig.Retry;
 import io.flowcontrol.FlowControlConfig.Settings;
 import io.flowcontrol.engine.ChargeService.Charge;
@@ -490,6 +491,97 @@ class ChargeServiceTest {
         assertEquals(0, second.charges);
     }
 
+    private static long inMillis(long millis) {
+        return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+    }
+
+    // The reconciler settles an UNKNOWN by itself: the provider's answer is stored, so the client's next question is answered from memory
+    @Test
+    void reconcilerSettlesAnUnknownWithoutTheClient() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(approved("ref-1").call());
+
+        assertEquals(1, service.reconcile(inMillis(150)));
+        assertEquals(0, service.openUnknowns());
+        provider.lookupAnswer = Optional.empty(); // from now on, answers must come from memory
+        assertEquals("ref-1", service.status(MERCHANT, KEY).orElseThrow().reference());
+    }
+
+    // Not before the first check is due (100 ms)
+    @Test
+    void reconcilerWaitsForTheFirstCheck() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+
+        assertEquals(0, service.reconcile(inMillis(10)));
+        assertEquals(0, provider.lookups);
+        assertEquals(1, service.openUnknowns());
+    }
+
+    // While the provider still doesn't know, lookups back off: 100 ms, then 200 ms more, then 400 ms more
+    @Test
+    void reconcilerBacksOff() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(unknown().call());
+
+        service.reconcile(inMillis(110));
+        assertEquals(1, provider.lookups);
+        service.reconcile(inMillis(250)); // the next is due 200 ms after the first lookup
+        assertEquals(1, provider.lookups, "too soon");
+        service.reconcile(inMillis(320));
+        assertEquals(2, provider.lookups);
+    }
+
+    // If the provider says it never arrived, nothing was charged, so the key is freed for a real retry
+    @Test
+    void reconcilerFreesTheKeyWhenNothingWasCharged() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.empty();
+
+        assertEquals(1, service.reconcile(inMillis(150)));
+        assertTrue(service.status(MERCHANT, KEY).isEmpty());
+    }
+
+    // Unknown for too long: parked as a dead letter, and the key stays held so a retry can never charge it twice
+    @Test
+    void reconcilerGivesUpButHoldsTheKey() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(unknown().call());
+
+        service.reconcile(inMillis(61_000));
+        assertEquals(1, service.deadLetterCount());
+        assertEquals(0, service.openUnknowns());
+        assertEquals(ChargeOutcome.UNKNOWN, service.charge(MERCHANT, KEY, AMOUNT).outcome(), "still held, never charged again");
+        assertEquals(1, provider.charges);
+    }
+
+    // Settled by the client first (its own GET): the reconciler just drops it, without asking the provider again
+    @Test
+    void reconcilerSkipsWhatTheClientAlreadySettled() throws InterruptedException {
+        provider.answers(unknown());
+        service.charge(MERCHANT, KEY, AMOUNT);
+        provider.lookupAnswer = Optional.of(approved("ref-1").call());
+        service.status(MERCHANT, KEY); // the client asks first
+        int lookupsSoFar = provider.lookups;
+
+        assertEquals(0, service.reconcile(inMillis(150)));
+        assertEquals(lookupsSoFar, provider.lookups);
+        assertEquals(0, service.openUnknowns());
+    }
+
+    // A crash mid-charge leaves an UNKNOWN too, and that's reconciled like any other
+    @Test
+    void reconcilerAlsoTakesCrashedCharges() {
+        provider.answers(() -> { throw new IllegalStateException("provider crashed"); });
+        assertThrows(IllegalStateException.class, () -> service.charge(MERCHANT, KEY, AMOUNT));
+
+        assertEquals(1, service.openUnknowns());
+    }
+
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
@@ -524,6 +616,7 @@ class ChargeServiceTest {
         private final List<String> sentKeys = new CopyOnWriteArrayList<>(); // keys the provider saw
         private volatile String lookedUpKey;
         private volatile Priority lastPriority; // what the service passed on
+        private volatile int lookups = 0;
         private volatile Duration lastTimeout;  // the time it was given
 
         FakeProvider() {
@@ -559,6 +652,7 @@ class ChargeServiceTest {
         @Override
         public Optional<ChargeResult> lookup(String idempotencyKey) {
             lookedUpKey = idempotencyKey;
+            lookups++;
             return lookupAnswer;
         }
     }
@@ -585,7 +679,7 @@ class ChargeServiceTest {
     }
 
     private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond, boolean spillover, Retry retry) {
-        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover, retry,
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover, retry, Reconcile.DEFAULT,
                 List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0, 0)));
     }
 }
