@@ -2,6 +2,7 @@ package io.flowcontrol.engine;
 
 import io.flowcontrol.FlowControlConfig;
 import io.flowcontrol.limit.KeyedLimiter;
+import io.flowcontrol.limit.RetryBudget;
 import io.flowcontrol.limit.Priority;
 import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
@@ -76,6 +77,9 @@ public class ChargeService {
     private final boolean spillover;
     private final FlowControlConfig.Retry retry;
 
+    // Each new charge earns budget.ratio of a retry; at most 10 saved up, so a short run of failures can still be retried
+    private final RetryBudget retryBudget;
+
     // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
     private static final int MAX_TRACKED_MERCHANTS = 10_000;
 
@@ -88,6 +92,7 @@ public class ChargeService {
         this.timeout = settings.timeout();
         this.spillover = settings.spillover();
         this.retry = settings.retry();
+        this.retryBudget = new RetryBudget(retry.budget(), 10);
         this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
         this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
@@ -117,6 +122,7 @@ public class ChargeService {
         }
 
         // 4. We own the key: charge, spilling over if a provider refuses for capacity and retrying elsewhere if one fails
+        retryBudget.deposit(); // a real new charge, so retries may grow with it
         long start = System.nanoTime();
         Set<Provider> tried = new HashSet<>();
         int retries = 0;
@@ -139,17 +145,21 @@ public class ChargeService {
             if (!(spill || again) || !timeLeft(start)) {
                 break;
             }
+            // Find somewhere to go first, so a retry is never paid for when there's no provider left to try
+            Provider next = router.pickOther(tried);
+            if (next == null) {
+                break;
+            }
             if (again) {
                 Duration wait = retry.delay(retries, ThreadLocalRandom.current().nextDouble());
                 if (!timeLeft(start, wait)) {
                     break; // the wait alone would use up the caller's time
                 }
+                if (!retryBudget.tryRetry()) {
+                    break; // retries are already at their share of traffic: answer FAILED rather than pile on
+                }
                 retries++;
                 Thread.sleep(wait);
-            }
-            Provider next = router.pickOther(tried);
-            if (next == null) {
-                break;
             }
 
             // Record the move before sending, so a lookup always asks the provider that has the request
