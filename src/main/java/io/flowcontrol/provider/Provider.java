@@ -27,20 +27,25 @@ public interface Provider extends AutoCloseable {
     void close();
 
     /** A live snapshot of a provider's health, for routers: requests in flight and waiting in our queue, smoothed latency and error rate. */
-    record Stats(int inFlight, int queued, boolean full, Duration latency, double errorRate, long samples) {
+    record Stats(int inFlight, int queued, boolean full, Duration latency, double errorRate, long samples, long congestion) {
 
         // Before anything is measured: nothing in flight or queued, not full, and no latency or error rate known yet
-        public static final Stats NONE = new Stats(0, 0, false, Duration.ZERO, 0, 0);
+        public static final Stats NONE = new Stats(0, 0, false, Duration.ZERO, 0, 0, 0);
 
         // The same numbers as seen through a queue in front: its waiting requests are load too, and a full queue refuses
         public Stats plusQueue(int waiting, boolean queueFull) {
-            return new Stats(inFlight, queued + waiting, full || queueFull, latency, errorRate, samples);
+            return new Stats(inFlight, queued + waiting, full || queueFull, latency, errorRate, samples, congestion);
         }
     }
 
     // What's been measured about this provider; NONE unless a MeasuredProvider is somewhere in the stack
     default Stats stats() {
         return Stats.NONE;
+    }
+
+    // The token bucket that limits this provider's rate, if there is one in the stack, so a controller can adjust it
+    default Optional<TokenBucket> rateLimit() {
+        return Optional.empty();
     }
 
     // Wraps this provider so it measures every charge sent through it
@@ -126,6 +131,11 @@ public interface Provider extends AutoCloseable {
         }
 
         @Override
+        public Optional<TokenBucket> rateLimit() {
+            return Optional.of(queue.bucket());
+        }
+
+        @Override
         public void close() {
             delegate.close();
         }
@@ -183,6 +193,11 @@ public interface Provider extends AutoCloseable {
         @Override
         public Stats stats() {
             return delegate.stats().plusQueue(0, breaker.refusing());
+        }
+
+        @Override
+        public Optional<TokenBucket> rateLimit() {
+            return delegate.rateLimit();
         }
 
         @Override
