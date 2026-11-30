@@ -27,6 +27,8 @@ services:
       FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
       FLOWCONTROL_MERCHANTLIMITPERSECOND: ${MERCHANT_LIMIT:-200} # MERCHANT_LIMIT=5 docker compose up ... to make the limit visible in a demo
       FLOWCONTROL_IDEMPOTENCYSTORE: redis # idempotency records shared by both instances (step 39)
+      FLOWCONTROL_LIMITSTORE: ${LIMIT_STORE:-redis} # global and merchant limits shared (step 41); LIMIT_STORE=local to compare
+      FLOWCONTROL_INSTANCES: 2 # each instance feeds every provider half its rate
       SPRING_DATA_REDIS_HOST: redis
       MANAGEMENT_HEALTH_REDIS_ENABLED: "true" # not healthy without its store
     ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
