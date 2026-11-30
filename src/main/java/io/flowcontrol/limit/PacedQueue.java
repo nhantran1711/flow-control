@@ -1,7 +1,8 @@
 package io.flowcontrol.limit;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -10,14 +11,30 @@ public class PacedQueue {
 
     private final TokenBucket bucket;
     private final int maxQueued;
+    private final long headStartNanos;
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition lineMoved = lock.newCondition();
 
-    // Waiting requests in arrival order; only the one at the front may take the next token
-    private final Deque<Thread> line = new ArrayDeque<>();
+    // One waiting request; rank = arrival time minus any head start, so a lower rank goes first and never changes
+    private static final class Waiter {
+        final long rank;
+        final long seq;  // arrival order, to break ties
+        boolean bumped;  // pushed out of a full line by a higher-ranked newcomer
 
-    // maxQueued = 0 means no line at all: a request that can't go straight away is refused at once
+        Waiter(long rank, long seq) {
+            this.rank = rank;
+            this.seq = seq;
+        }
+    }
+
+    private static final Comparator<Waiter> ORDER = Comparator.<Waiter>comparingLong(w -> w.rank).thenComparingLong(w -> w.seq);
+
+    // Waiting requests by rank; only the one at the front may take the next token
+    private final PriorityQueue<Waiter> line = new PriorityQueue<>(ORDER);
+    private long nextSeq = 0;
+
+    // A plain first-come-first-served line; maxQueued = 0 means no line at all, so excess is refused at once
     public PacedQueue(TokenBucket bucket, int maxQueued) {
         this(bucket, maxQueued, Duration.ZERO);
     }
