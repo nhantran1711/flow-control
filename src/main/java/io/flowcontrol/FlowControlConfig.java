@@ -117,7 +117,7 @@ public class FlowControlConfig {
         // Build the weighted list in the same order as the settings, so the user can see which provider is which weight
         for (int i = 0; i < providers.all().size(); i++) {
             ProviderSpec spec = settings.providers().get(i);
-            weighted.add(new Router.Weighted(providers.all().get(i), spec.weightFor(settings.routing(), settings.timeout()), spec.feePercent()));
+            weighted.add(new Router.Weighted(providers.all().get(i), spec.weightFor(settings.routing(), settings.timeout()), spec.feePercent(), spec.meanLatency()));
         }
 
         

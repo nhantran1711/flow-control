@@ -127,7 +127,7 @@ public class Main {
                 case QUEUE -> provider.measured().queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime()); // as in the server
             };
             Provider seen = setup.statsAge().isPositive() ? new StaleStats(route, setup.statsAge()) : route;
-            routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT), spec.feePercent())); // weighted to suit the router, as in the server
+            routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT), spec.feePercent(), spec.meanLatency())); // as in the server
         }
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
