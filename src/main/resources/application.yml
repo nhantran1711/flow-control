@@ -20,6 +20,7 @@ flowcontrol:
     max-retries: 2
     base-delay: 10ms # waits 5-10 ms before the 1st retry, 10-20 ms before the 2nd, at most max-delay
     max-delay: 50ms
+    budget: 0.1 # retries can be at most ~10% of charges, so an outage can't become a retry storm
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
   providers:
     - id: provider-a
