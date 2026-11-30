@@ -1,6 +1,11 @@
 spring:
   application:
     name: flowcontrol
+  data:
+    redis: # used only when flowcontrol.idempotency-store is redis
+      host: localhost
+      timeout: 200ms         # a command that takes longer fails, instead of hanging a charge (the default is 60 s)
+      connect-timeout: 200ms
   threads:
     virtual:
       enabled: true # each HTTP request runs on its own virtual thread
@@ -27,6 +32,7 @@ flowcontrol:
     give-up-after: 60s   # then it's parked as a dead letter for a person to check (its key stays held)
   controller:
     adaptive-rates: false # AIMD rates: measured no better than the fixed 90% here (step 32), so it only observes
+  idempotency-store: memory # memory (this instance only) or redis (shared by every instance, survives restarts)
   # simulator-url: http://localhost:9090 # use the provider service (SimulatorServer) instead of providers in this process
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
   providers:
@@ -45,3 +51,8 @@ flowcontrol:
       mean-latency: 50ms
       failure-rate: 0.0001 # 99.99% reliable
       fee-percent: 3.1
+
+management:
+  health:
+    redis:
+      enabled: false # on only where Redis is used (compose.yaml), so a server without Redis still reports UP
