@@ -41,25 +41,45 @@ public class Main {
     // One charge's result, and which provider it was sent to
     private record Routed(Provider provider, ChargeResult result) {}
 
+    // What happens to traffic over a provider's capacity
+    private enum Shedding {
+        NONE("no limits"), REJECT("limit, reject excess"), QUEUE("limit, queue excess");
+
+        private final String label;
+
+        Shedding(String label) {
+            this.label = label;
+        }
+    }
+
 
 
     public static void main(String[] args) throws Exception {
 
-        // Together the providers can handle 1,000 req/s. 900 req/s should fit, 2,000 req/s can't. Each without, then with limits.
-        for (int rate : List.of(900, 2_000)) {
-            runLoad(rate, Duration.ofSeconds(5), false);
-            runLoad(rate, Duration.ofSeconds(5), true);
+        // Bursty: 450 req/s on average (150/s per provider, under every capacity), but arriving in clumps every 200 ms
+        for (Shedding mode : Shedding.values()) {
+            runLoad(450, Duration.ofMillis(200), Duration.ofSeconds(5), mode);
         }
+
+        // Steady overload: 2,000 req/s against 1,000 req/s of capacity; a queue can't create capacity
+        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.REJECT);
+        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.QUEUE);
     }
 
     // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
-    private static void runLoad(int ratePerSecond, Duration duration, boolean limited) throws Exception {
+    private static void runLoad(int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode) throws Exception {
         List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
 
-        // With limits, each provider sits behind a token bucket at its capacity, so excess is refused before it's sent
+        // With limits, each provider sits behind a token bucket at its capacity; excess is refused, or waits while there's time
         List<Provider> routes = new ArrayList<>();
         for (int i = 0; i < providers.size(); i++) {
-            routes.add(limited ? providers.get(i).limitedTo(SPECS.get(i).capacityPerSecond()) : providers.get(i));
+            SimulatedProvider provider = providers.get(i);
+            ProviderSpec spec = SPECS.get(i);
+            routes.add(switch (mode) {
+                case NONE -> provider;
+                case REJECT -> provider.limitedTo(spec.capacityPerSecond());
+                case QUEUE -> provider.queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime());
+            });
         }
         Router router = Router.roundRobin(routes);
 
@@ -67,14 +87,14 @@ public class Main {
 
         // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
         try {
-            routed = sendLoad(router, ratePerSecond, duration);
+            routed = sendLoad(router, ratePerSecond, burstEvery, duration);
         } finally {
             // Closing a provider waits for charges it was still doing after the caller gave up
             providers.forEach(SimulatedProvider::close);
         }
 
         // Print a report comparing what the caller saw with what the providers actually did, including charges that were approved but the caller never heard about
-        printReport(providers, ratePerSecond, duration, limited, routed);
+        printReport(providers, ratePerSecond, burstEvery, duration, mode, routed);
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
