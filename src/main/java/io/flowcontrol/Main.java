@@ -105,7 +105,7 @@ public class Main {
     }
 
     // Send charges at the given rate for the given duration, letting the router pick each one's provider; bursty if burstEvery > 0
-    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration burstEvery, Duration duration) throws Exception {
+    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration burstEvery, Duration duration, double batchShare) throws Exception {
 
         // How many charges to send in total
         long totalCharges = ratePerSecond * duration.toSeconds();
@@ -129,8 +129,9 @@ public class Main {
                 // Catch up to the schedule, then check again in about a millisecond
                 while (futures.size() < due) {
                     Provider provider = router.pick();
+                    Priority priority = ThreadLocalRandom.current().nextDouble() < batchShare ? Priority.BATCH : Priority.INTERACTIVE;
                     futures.add(executor.submit(
-                            () -> new Routed(provider, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT)))); // a new payment, $10.00
+                            () -> new Routed(provider, priority, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT, priority)))); // a new payment, $10.00
                 }
                 Thread.sleep(1);
             }
@@ -171,6 +172,13 @@ public class Main {
         }
 
         printRow("total", routed.stream().map(Routed::result).toList(), ledgerApprovedTotal);
+
+        // With mixed traffic, also split by priority; the provider's books don't record priority, so no hidden count here
+        if (routed.stream().anyMatch(r -> r.priority() == Priority.BATCH)) {
+            for (Priority priority : Priority.values()) {
+                printRow(priority.name().toLowerCase(), routed.stream().filter(r -> r.priority() == priority).map(Routed::result).toList(), -1);
+            }
+        }
     }
 
     // One row of the report: share rejected or unknown, answered latency, and approvals the caller never heard about
@@ -191,8 +199,8 @@ public class Main {
         answered.sort(null);
 
         int total = results.size();
-        long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
-        System.out.printf("  %-11s %,7d %8.1f%% %7.1f%% %7s %7s  %,d%n",
+        String hidden = ledgerApproved < 0 ? "-" : String.format("%,d", ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0));
+        System.out.printf("  %-11s %,7d %8.1f%% %7.1f%% %7s %7s  %s%n",
                 name, total,
                 percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
