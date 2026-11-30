@@ -27,6 +27,11 @@ public class CircuitBreaker {
         public void failure() {
             report(this, true);
         }
+
+        // The call told us nothing about health (e.g. refused for capacity): it doesn't count, and a trial slot is given back
+        public void cancel() {
+            release(this);
+        }
     }
 
     private final int minCalls;
@@ -111,13 +116,23 @@ public class CircuitBreaker {
         return state == State.HALF_OPEN && trialsGiven >= trialCalls;
     }
 
-    private synchronized void report(Permit permit, boolean failed) {
-        // Each permit is reported once, and only if it was issued for the current state (generation)
+    private synchronized void release(Permit permit) {
+        markReported(permit);
+        if (permit.generation == generation && state == State.HALF_OPEN) {
+            trialsGiven--; // someone else may try instead
+        }
+    }
+
+    private void markReported(Permit permit) {
         if (permit.reported) {
             throw new IllegalStateException("each permit is reported once");
         }
-
         permit.reported = true;
+    }
+
+    private synchronized void report(Permit permit, boolean failed) {
+        // Each permit is reported once, and only if it was issued for the current state (generation)
+        markReported(permit);
         if (permit.generation != generation) {
             return; // let through before the last state change: it says nothing about now
         }
