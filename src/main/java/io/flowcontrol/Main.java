@@ -13,6 +13,11 @@ import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -31,6 +36,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.LongUnaryOperator;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /** The benchmark: each traffic pattern against each setup (router + overload handling), repeated to show how noisy the numbers are. */
 public class Main {
@@ -155,6 +162,10 @@ public class Main {
     private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("--http")) {
+            runHttp(Arrays.copyOfRange(args, 1, args.length));
+            return;
+        }
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
                 TIMEOUT.toMillis(), RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
 
@@ -163,12 +174,12 @@ public class Main {
                 : LOADS.stream().filter(l -> Arrays.stream(args).anyMatch(a -> l.name().contains(a))).toList();
 
         for (Load load : chosen) {
-            Map<Setup, List<Metrics>> results = new LinkedHashMap<>();
+            Map<String, List<Metrics>> results = new LinkedHashMap<>();
 
             // Modes take turns within each repeat, so a slow moment on this machine doesn't all land on one mode
             for (int run = 0; run < REPEATS; run++) {
                 for (Setup setup : SETUPS) {
-                    results.computeIfAbsent(setup, s -> new ArrayList<>()).add(runLoad(load, setup));
+                    results.computeIfAbsent(setup.label(), s -> new ArrayList<>()).add(runLoad(load, setup));
                     System.err.print(".");
                 }
             }
@@ -235,7 +246,11 @@ public class Main {
         if (setup.reconcile()) {
             service.reconcile(System.nanoTime() + Duration.ofSeconds(5).toNanos());
         }
-        return measure(providers, routed, service.openUnknowns(), controller.decisions());
+        long ledgerApproved = providers.stream().mapToLong(p -> p.countInLedger(ChargeOutcome.APPROVED)).sum();
+        List<Controller.Decision> decisions = controller.decisions();
+        long switches = decisions.stream().filter(d -> d.change().startsWith("systemic mode")).count();
+        long onAtMs = decisions.stream().filter(d -> d.change().startsWith("systemic mode on")).mapToLong(d -> d.tick() * 100).findFirst().orElse(-1);
+        return measure(ledgerApproved, routed, service.openUnknowns(), switches, onAtMs);
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
@@ -300,7 +315,7 @@ public class Main {
     }
 
     // Compares what the caller saw with what the providers' books say actually happened
-    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed, int stillUnknown, List<Controller.Decision> decisions) {
+    private static Metrics measure(long ledgerApproved, List<Routed> routed, int stillUnknown, long switches, long onAtMs) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
@@ -308,47 +323,44 @@ public class Main {
             ChargeOutcome outcome = r.result().outcome();
             counts.merge(outcome, 1, Integer::sum);
 
-            // Only charges answered in time have a meaningful latency; rejected and UNKNOWN ones don't
-            if (outcome != ChargeOutcome.REJECTED && outcome != ChargeOutcome.UNKNOWN) {
+            // Only charges answered in time have a meaningful latency; rejected, throttled and UNKNOWN ones don't
+            if (outcome != ChargeOutcome.REJECTED && outcome != ChargeOutcome.THROTTLED && outcome != ChargeOutcome.UNKNOWN) {
                 answered.add(r.result().latency());
             }
         }
         answered.sort(null);
 
         // Approvals in the providers' books that the caller never heard about
-        long ledgerApproved = providers.stream().mapToLong(p -> p.countInLedger(ChargeOutcome.APPROVED)).sum();
         long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
 
         int total = routed.size();
         return new Metrics(
-                percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
+                percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0) + counts.getOrDefault(ChargeOutcome.THROTTLED, 0), total), // turned away, by a provider or our limit
                 percent(counts.getOrDefault(ChargeOutcome.FAILED, 0), total),
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
                 hidden,
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
                 stillUnknown, // UNKNOWNs nobody has settled: without the reconciler, all of them until a client asks
-                // Stability: how often systemic mode switched, and when it first came on (ticks are 100 ms from the start; -1 = never)
-                decisions.stream().filter(d -> d.change().startsWith("systemic mode")).count(),
-                decisions.stream().filter(d -> d.change().startsWith("systemic mode on")).mapToLong(d -> d.tick() * 100).findFirst().orElse(-1));
+                switches, onAtMs); // stability: how often systemic mode switched, and when it first came on (-1 = never)
     }
 
     // Share of this priority's charges that were rejected
     private static double rejectedPercent(List<Routed> routed, Priority priority) {
         List<Routed> mine = routed.stream().filter(r -> r.priority() == priority).toList();
-        long rejected = mine.stream().filter(r -> r.result().outcome() == ChargeOutcome.REJECTED).count();
+        long rejected = mine.stream().filter(r -> r.result().outcome() == ChargeOutcome.REJECTED || r.result().outcome() == ChargeOutcome.THROTTLED).count();
         return percent(rejected, mine.size());
     }
 
     // One table per load: a row per mode, each cell the median and the range over the repeats
-    private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
+    private static void printSummary(Load load, Map<String, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
         System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n",
                 "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
 
-        for (Setup setup : SETUPS) {
-            List<Metrics> runs = results.get(setup);
-            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n", setup.label(),
+        for (Map.Entry<String, List<Metrics>> row : results.entrySet()) {
+            List<Metrics> runs = row.getValue();
+            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n", row.getKey(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
                     spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::modeSwitches, "%.0f"), spread(runs, Metrics::onAtMs, "%.0f"));
@@ -364,6 +376,163 @@ public class Main {
 
     private static double percent(long part, long whole) {
         return whole == 0 ? 0 : 100.0 * part / whole;
+    }
+
+    // ---- --http: the same loads against running servers (docker compose up), over real HTTP; faults go through the simulator ----
+
+    private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(1)).build();
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final String SIMULATOR = "http://localhost:9090";
+
+    // e.g. Main --http target=http://localhost:8080 instances=http://localhost:8081,http://localhost:8082 label="2 instances" flaky
+    private static void runHttp(String[] args) throws Exception {
+        String target = "http://localhost:8080";
+        List<String> instances = List.of("http://localhost:8081");
+        String label = "http";
+        double scale = 1;
+        List<String> words = new ArrayList<>();
+        for (String arg : args) {
+            if (arg.startsWith("target=")) target = arg.substring(7);
+            else if (arg.startsWith("instances=")) instances = List.of(arg.substring(10).split(","));
+            else if (arg.startsWith("label=")) label = arg.substring(6);
+            else if (arg.startsWith("scale=")) scale = Double.parseDouble(arg.substring(6)); // with compose.bench.yaml: 0.25
+            else words.add(arg);
+        }
+        double factor = scale;
+        List<Load> chosen = (words.isEmpty() ? LOADS : LOADS.stream().filter(l -> words.stream().anyMatch(w -> l.name().contains(w))).toList())
+                .stream().map(l -> new Load(l.name(), e -> (long) (l.arrivedBy().applyAsLong(e) * factor), l.faults())).toList();
+        System.out.printf("Arrival rates x %s. ", scale);
+        System.out.printf("HTTP to %s (controllers %s), %d s per run, %.0f%% batch, %d runs each: median (min-max); still unknown = no HTTP answer at all%n",
+                target, instances, RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
+
+        // A fresh JVM is slow and CPU-hungry until the JIT has compiled the hot paths: ~30 s of the healthy load first (measured, step 43)
+        Load warmUp = new Load("warm-up", e -> (long) (e * 900 * factor / 1_000_000_000L));
+        for (int i = 0; i < 8; i++) {
+            httpRun(target, instances, warmUp);
+        }
+        for (Load load : chosen) {
+            List<Metrics> runs = new ArrayList<>();
+            for (int run = 0; run < REPEATS; run++) {
+                runs.add(httpRun(target, instances, load));
+                System.err.print(".");
+            }
+            System.err.println();
+            printSummary(load, Map.of(label, runs));
+        }
+    }
+
+    // One run over HTTP: open-loop arrivals as in-process, faults via the simulator, the truth from its ledger, mode switches from /controller
+    private static Metrics httpRun(String target, List<String> instances, Load load) throws Exception {
+        long approvedBefore = ledgerApproved();
+        Map<String, Long> tickBefore = new HashMap<>();
+        for (String instance : instances) {
+            tickBefore.put(instance, getJson(instance + "/controller").path("latest").path("tick").asLong());
+        }
+
+        List<Future<Routed>> futures = new ArrayList<>();
+        Map<String, Fault> current = new HashMap<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            long start = System.nanoTime();
+            for (long elapsed = 0; elapsed < RUN.toNanos(); elapsed = System.nanoTime() - start) {
+                applyHttpFaults(load, current, elapsed);
+                long due = load.arrivedBy().applyAsLong(elapsed);
+                while (futures.size() < due) {
+                    Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
+                    String merchant = "bench-" + futures.size() % 1000; // many merchants, so the 200/s merchant limit stays out of the way
+                    futures.add(executor.submit(() -> httpCharge(target, merchant, priority)));
+                }
+                Thread.sleep(1);
+            }
+        } finally {
+            for (ProviderSpec spec : SPECS) {
+                send(HttpRequest.newBuilder(URI.create(SIMULATOR + "/sim/" + spec.id() + "/condition")).DELETE().build());
+            }
+        }
+        Thread.sleep(1000); // charges the callers gave up on are still finishing at the simulator
+
+        List<Routed> routed = new ArrayList<>();
+        int noAnswer = 0;
+        for (Future<Routed> future : futures) {
+            Routed r = future.get();
+            if (r == null) noAnswer++;
+            else routed.add(r);
+        }
+
+        long switches = 0;
+        long onAtMs = -1;
+        for (String instance : instances) {
+            for (JsonNode decision : getJson(instance + "/controller").path("decisions")) {
+                long tick = decision.path("tick").asLong() - tickBefore.get(instance);
+                if (tick > 0 && decision.path("change").asString().startsWith("systemic mode")) {
+                    switches++;
+                    if (decision.path("change").asString().startsWith("systemic mode on") && (onAtMs < 0 || tick * 100 < onAtMs)) {
+                        onAtMs = tick * 100;
+                    }
+                }
+            }
+        }
+        return measure(ledgerApproved() - approvedBefore, routed, noAnswer, switches, onAtMs);
+    }
+
+    // One charge over HTTP; the status code says what happened (as the API maps it); null if no answer came at all
+    private static Routed httpCharge(String target, String merchant, Priority priority) throws InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(target + "/charges")).timeout(Duration.ofSeconds(2))
+                .header("Content-Type", "application/json").header("Merchant-Id", merchant)
+                .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("Payment-Priority", priority == Priority.BATCH ? "batch" : "interactive")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"amountCents\":1000}")).build();
+        long start = System.nanoTime();
+        try {
+            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            ChargeOutcome outcome = switch (response.statusCode()) {
+                case 201 -> ChargeOutcome.APPROVED;
+                case 402 -> ChargeOutcome.DECLINED;
+                case 502 -> ChargeOutcome.FAILED;
+                case 429 -> ChargeOutcome.THROTTLED;
+                case 202 -> ChargeOutcome.UNKNOWN;
+                default -> ChargeOutcome.REJECTED; // 503: refused for capacity, nothing charged
+            };
+            String provider = JSON.readTree(response.body()).path("provider").asString(null);
+            return new Routed(provider, priority, new ChargeResult(outcome, null, Duration.ofNanos(System.nanoTime() - start)));
+        } catch (IOException e) {
+            return null; // the server never answered
+        }
+    }
+
+    // As applyFaults(), but through the simulator's condition endpoint
+    private static void applyHttpFaults(Load load, Map<String, Fault> current, long elapsedNanos) throws InterruptedException {
+        for (ProviderSpec spec : SPECS) {
+            Fault active = load.faults().stream().filter(f -> f.provider().equals(spec.id()) && f.activeAt(elapsedNanos)).findFirst().orElse(null);
+            URI condition = URI.create(SIMULATOR + "/sim/" + spec.id() + "/condition");
+            if (active != null && !active.equals(current.get(spec.id()))) {
+                send(HttpRequest.newBuilder(condition).header("Content-Type", "application/json")
+                        .PUT(HttpRequest.BodyPublishers.ofString("{\"latencyFactor\":" + active.latencyFactor() + ",\"failureRate\":" + active.failureRate() + "}")).build());
+                current.put(spec.id(), active);
+            } else if (active == null && current.remove(spec.id()) != null) {
+                send(HttpRequest.newBuilder(condition).DELETE().build());
+            }
+        }
+    }
+
+    // Approved charges in the simulator's books, over every provider
+    private static long ledgerApproved() throws InterruptedException {
+        long approved = 0;
+        for (ProviderSpec spec : SPECS) {
+            approved += getJson(SIMULATOR + "/sim/" + spec.id() + "/ledger").path("APPROVED").asLong();
+        }
+        return approved;
+    }
+
+    private static JsonNode getJson(String url) throws InterruptedException {
+        return JSON.readTree(send(HttpRequest.newBuilder(URI.create(url)).GET().build()));
+    }
+
+    private static String send(HttpRequest request) throws InterruptedException {
+        try {
+            return HTTP.send(request, HttpResponse.BodyHandlers.ofString()).body();
+        } catch (IOException e) {
+            throw new IllegalStateException("benchmark couldn't reach " + request.uri(), e);
+        }
     }
 
     // Shows routers a provider's stats as they were up to `age` ago, the way a shared snapshot would; everything else passes straight through
