@@ -1,5 +1,6 @@
 package io.flowcontrol;
 
+import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
@@ -126,13 +127,14 @@ public class FlowControlConfig {
     @Bean
     Providers providers(Settings settings) {
         List<Provider> all = new ArrayList<>();
+        CircuitBreaker.Group breakers = new CircuitBreaker.Group(); // at least one provider always stays in service
 
         // Create a provider for each entry in the settings, and log what was created so the user can see it
         for (ProviderSpec spec : settings.providers()) {
             SimulatedProvider provider = SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait());
             // Never send more than it can handle; a burst waits in line while there's still time to finish
             // Measured inside the limit (only what was really sent); the breaker outside it, so an open breaker refuses before queueing
-            all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()).guarded());
+            all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()).guarded(breakers));
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
         }
 
