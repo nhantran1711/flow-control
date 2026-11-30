@@ -3,6 +3,7 @@ package io.flowcontrol.api;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
+import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.ChargeOutcome;
 import java.time.Duration;
 import org.springframework.http.HttpHeaders;
@@ -41,7 +42,9 @@ public class ChargeController {
     }
 
     @PostMapping
-    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
+    public ResponseEntity<ChargeResponse> charge(@RequestHeader("Merchant-Id") String merchant, @RequestHeader("Idempotency-Key") String key,
+                                                 @RequestHeader(value = "Payment-Priority", defaultValue = "interactive") String priority,
+                                                 @RequestBody ChargeRequest request) throws InterruptedException {
 
         // Validate the request before doing any work, so the caller gets a fast answer for bad requests
         requireHeader("Merchant-Id", merchant); // who is charging (in a real API this comes from authentication)
@@ -52,8 +55,16 @@ public class ChargeController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "amountCents must be positive");
         }
 
+        // Not "Priority": that standard header (RFC 9218) is sent by browsers and means something else
+        Priority urgency;
+        try {
+            urgency = Priority.parse(priority);
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Payment-Priority must be interactive or batch");
+        }
+
         // The service routes and charges, or replays the stored result if this key was seen before
-        Charge charge = chargeService.charge(merchant, key, request.amountCents());
+        Charge charge = chargeService.charge(merchant, key, request.amountCents(), urgency);
 
         ResponseEntity.BodyBuilder response = ResponseEntity.status(statusFor(charge.outcome()))
                 .header("Idempotent-Replayed", String.valueOf(charge.replayed()));
