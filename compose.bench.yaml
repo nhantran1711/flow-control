@@ -19,3 +19,7 @@ services:
     environment:
       <<: *half
       FLOWCONTROL_BATCHQUEUE: direct
+  flowcontrol-3:
+    environment:
+      <<: *half
+      FLOWCONTROL_BATCHQUEUE: direct

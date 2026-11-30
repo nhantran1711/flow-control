@@ -69,6 +69,11 @@ services:
     <<: *flowcontrol
     ports: ["8082:8080"]
 
+  flowcontrol-3:
+    <<: *flowcontrol
+    ports: ["8083:8080"]
+    profiles: [three]
+
   nginx:
     image: nginx:1.29-alpine
     volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
@@ -78,6 +83,9 @@ services:
         condition: service_healthy
       flowcontrol-2:
         condition: service_healthy
+      flowcontrol-3:
+        condition: service_healthy
+        required: false # not there without the "three" profile
 
 volumes:
   redis-data: # survives docker compose down (but not down -v)
