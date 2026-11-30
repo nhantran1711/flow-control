@@ -17,6 +17,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 /** Charges through the router, at most once per idempotency key, and resolves UNKNOWN charges by asking the provider. */
@@ -80,6 +83,14 @@ public class ChargeService {
     // Each new charge earns budget.ratio of a retry; at most 10 saved up, so a short run of failures can still be retried
     private final RetryBudget retryBudget;
 
+    // UNKNOWNs waiting to be reconciled: since when, how many lookups so far, and when the next one is due (System.nanoTime())
+    private record Pending(long since, int lookups, long nextAt) {}
+
+    private final Map<ChargeKey, Pending> pending = new ConcurrentHashMap<>();
+    private final Set<ChargeKey> deadLetters = ConcurrentHashMap.newKeySet();
+    private final FlowControlConfig.Reconcile reconcileSettings;
+    private static final Logger log = LoggerFactory.getLogger(ChargeService.class);
+
     // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
     private static final int MAX_TRACKED_MERCHANTS = 10_000;
 
@@ -93,6 +104,7 @@ public class ChargeService {
         this.spillover = settings.spillover();
         this.retry = settings.retry();
         this.retryBudget = new RetryBudget(retry.budget(), 10);
+        this.reconcileSettings = settings.reconcile();
         this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
         this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
@@ -135,6 +147,7 @@ public class ChargeService {
             } catch (InterruptedException | RuntimeException e) {
                 // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
                 attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
+                awaitReconciliation(id);
                 throw e;
             }
 
@@ -177,6 +190,9 @@ public class ChargeService {
             attempts.remove(id, sent);
         } else {
             attempts.put(id, sent.withResult(result));
+            if (result.outcome() == ChargeOutcome.UNKNOWN) {
+                awaitReconciliation(id);
+            }
         }
 
         return toCharge(sent.withResult(result), false);
@@ -201,6 +217,63 @@ public class ChargeService {
         Duration global = globalLimit.timeUntilNextToken();
 
         return own.compareTo(global) > 0 ? own : global;
+    }
+
+    // Every 50 ms in the server (@EnableScheduling): settles what it can
+    @Scheduled(fixedDelay = 50)
+    public void reconcileNow() {
+        int settled = reconcile(System.nanoTime());
+        if (settled > 0) {
+            log.info("Reconciled {} UNKNOWN charge(s); {} still open, {} dead letters", settled, openUnknowns(), deadLetterCount());
+        }
+    }
+
+    // Looks up each UNKNOWN that's due at the provider that has it; returns how many were settled. `now` is a System.nanoTime() value
+    public int reconcile(long now) {
+        int settled = 0;
+        for (Map.Entry<ChargeKey, Pending> entry : pending.entrySet()) {
+            ChargeKey id = entry.getKey();
+            Pending due = entry.getValue();
+            if (due.nextAt() > now) {
+                continue;
+            }
+
+            // Settled meanwhile, e.g. by the client's own GET or retry: nothing left to do
+            Attempt attempt = attempts.get(id);
+            if (attempt == null || attempt.result() == null || attempt.result().outcome() != ChargeOutcome.UNKNOWN) {
+                pending.remove(id, due);
+                continue;
+            }
+
+            if (resolve(id, attempt).result().outcome() != ChargeOutcome.UNKNOWN) {
+                pending.remove(id, due);
+                settled++;
+            } else if (now - due.since() >= reconcileSettings.giveUpAfter().toNanos()) {
+                // Unknown for too long: a person must check with the provider. The key stays held, so it can never be charged twice
+                pending.remove(id, due);
+                deadLetters.add(id);
+                log.warn("Charge {} for {} still UNKNOWN at {} after {}: parked as a dead letter",
+                        id.key(), id.merchant(), attempt.provider().getId(), reconcileSettings.giveUpAfter());
+            } else {
+                int lookups = due.lookups() + 1;
+                pending.replace(id, due, new Pending(due.since(), lookups, now + reconcileSettings.interval(lookups).toNanos()));
+            }
+        }
+        return settled;
+    }
+
+    // How many UNKNOWNs are still being reconciled, and which ones were given up on
+    public int openUnknowns() {
+        return pending.size();
+    }
+
+    public int deadLetterCount() {
+        return deadLetters.size();
+    }
+
+    private void awaitReconciliation(ChargeKey id) {
+        long now = System.nanoTime();
+        pending.put(id, new Pending(now, 0, now + reconcileSettings.interval(0).toNanos()));
     }
 
     // What we know about this merchant's key, asking the provider first if it's still unresolved; empty if never seen
