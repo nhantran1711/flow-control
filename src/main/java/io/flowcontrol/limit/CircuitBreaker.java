@@ -16,6 +16,16 @@ public class CircuitBreaker {
     public static final class Group {
         private final List<Double> failureRates = new ArrayList<>(); // each member's latest, as it reports them
         private final List<Boolean> out = new ArrayList<>();         // open or half-open
+        private boolean held = false;                                // systemic trouble: every member stays in service
+
+        // Held: no member may open, and open ones let calls through, since cutting anyone off only removes capacity
+        public synchronized void hold(boolean on) {
+            held = on;
+        }
+
+        private synchronized boolean held() {
+            return held;
+        }
 
         // Members call in with their own lock held; the group never calls back into a breaker, so locks only nest breaker → group
         private synchronized int join() {
@@ -31,6 +41,9 @@ public class CircuitBreaker {
         // May this member go out? Only if another in service is clearly healthy (under half the threshold) and can take its traffic;
         // if the others are failing too, the problem isn't this provider, and cutting it off only removes capacity
         private synchronized boolean tryLeave(int member, double threshold) {
+            if (held) {
+                return false;
+            }
             for (int other = 0; other < failureRates.size(); other++) {
                 if (other != member && !out.get(other) && failureRates.get(other) < threshold / 2) {
                     out.set(member, true);
@@ -132,6 +145,9 @@ public class CircuitBreaker {
 
     // A permit if the call may go ahead; empty while open, or while half-open with all trial calls handed out
     public synchronized Optional<Permit> tryAcquire() {
+        if (group != null && group.held()) {
+            return Optional.of(new Permit(-1)); // held: let it through; its outcome is ignored (says nothing about this provider)
+        }
         if (state == State.OPEN && clock.getAsLong() - openedAt >= openForNanos) {
             moveTo(State.HALF_OPEN); // cool-down over: let a few trial calls find out whether it has recovered
         }
@@ -155,6 +171,9 @@ public class CircuitBreaker {
 
     // True while calls are being refused right now: open and still cooling down, or half-open with no trial left
     public synchronized boolean refusing() {
+        if (group != null && group.held()) {
+            return false;
+        }
         if (state == State.OPEN) {
             return clock.getAsLong() - openedAt < openForNanos;
         }

@@ -83,6 +83,9 @@ public class ChargeService {
     // Each new charge earns budget.ratio of a retry; at most 10 saved up, so a short run of failures can still be retried
     private final RetryBudget retryBudget;
 
+    // Set by the controller in systemic trouble: retries would only spend capacity that every provider is short of
+    private volatile boolean retriesPaused = false;
+
     // UNKNOWNs waiting to be reconciled: since when, how many lookups so far, and when the next one is due (System.nanoTime())
     private record Pending(long since, int lookups, long nextAt) {}
 
@@ -154,7 +157,7 @@ public class ChargeService {
             // Both REJECTED and FAILED charged nothing, so another provider may try: REJECTED spills over at once,
             // FAILED is retried after a backoff. UNKNOWN never moves: it may already be charged
             boolean spill = spillover && result.outcome() == ChargeOutcome.REJECTED;
-            boolean again = result.outcome() == ChargeOutcome.FAILED && retries < retry.maxRetries();
+            boolean again = result.outcome() == ChargeOutcome.FAILED && retries < retry.maxRetries() && !retriesPaused;
             if (!(spill || again) || !timeLeft(start)) {
                 break;
             }
@@ -260,6 +263,10 @@ public class ChargeService {
             }
         }
         return settled;
+    }
+
+    public void pauseRetries(boolean paused) {
+        this.retriesPaused = paused;
     }
 
     // How many UNKNOWNs are still being reconciled, and which ones were given up on
