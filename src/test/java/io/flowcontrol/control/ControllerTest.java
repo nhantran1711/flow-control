@@ -10,6 +10,7 @@ import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -180,6 +181,69 @@ class ControllerTest {
     void noRateLimitMeansNothingToAdjust() {
         assertEquals(0, tickA(50, 400, 25).rate());
         assertTrue(controller.decisions().isEmpty());
+    }
+
+    // A (500/s) and B (300/s) with the given error rates; returns what the controller switched this tick, if anything
+    private final List<Boolean> switches = new ArrayList<>();
+    private final Controller watcher = new Controller(List.of(
+            new Controller.Controlled(a, Duration.ofMillis(80), 500),
+            new Controller.Controlled(b, Duration.ofMillis(120), 300)), false, List.of(switches::add));
+    private long watchClock = 0;
+
+    private boolean tickWith(double errorsA, double errorsB) {
+        a.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(80), errorsA, 100, 0);
+        b.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(120), errorsB, 100, 0);
+        watchClock += ms(100);
+        return watcher.tick(watchClock).systemic();
+    }
+
+    // B alone in trouble is 300 of 800 (37.5%): local, so nothing is switched however long it lasts
+    @Test
+    void oneProviderInTroubleIsLocal() {
+        for (int i = 0; i < 10; i++) {
+            assertEquals(false, tickWith(0, 0.4));
+        }
+        assertTrue(switches.isEmpty());
+    }
+
+    // Both in trouble (100% of capacity) for 2 ticks: systemic mode starts, the actions are switched on, and it's logged
+    @Test
+    void halfTheCapacityInTroubleIsSystemic() {
+        assertEquals(false, tickWith(0.4, 0.4), "one tick isn't enough");
+        assertEquals(true, tickWith(0.4, 0.4));
+        assertEquals(List.of(true), switches);
+        assertTrue(watcher.decisions().getLast().change().startsWith("systemic mode on"));
+    }
+
+    // Leaving takes 3 ticks under 25%: B still troubled (37.5%) keeps it on, then healthy ticks end it
+    @Test
+    void leavingNeedsAClearRecovery() {
+        tickWith(0.4, 0.4);
+        tickWith(0.4, 0.4);
+        assertEquals(true, tickWith(0, 0.4), "37.5% isn't under 25%: still systemic");
+        assertEquals(true, tickWith(0, 0));
+        assertEquals(true, tickWith(0, 0));
+        assertEquals(false, tickWith(0, 0), "the 3rd healthy tick ends it");
+        assertEquals(List.of(true, false), switches);
+    }
+
+    // One noisy tick doesn't count: the streak restarts, so trouble must be steady to switch
+    @Test
+    void aSingleBadTickDoesNotSwitch() {
+        tickWith(0.4, 0.4);
+        tickWith(0, 0);
+        assertEquals(false, tickWith(0.4, 0.4));
+        assertTrue(switches.isEmpty());
+    }
+
+    // Slowness counts as trouble too: A at 2x normal with B fine is 62.5% of capacity
+    @Test
+    void slownessCountsAsTrouble() {
+        a.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(160), 0, 100, 0);
+        b.stats = new Provider.Stats(0, 0, false, Duration.ofMillis(120), 0, 100, 0);
+        watcher.tick(ms(100));
+        assertTrue(watcher.tick(ms(200)).systemic());
+        assertTrue(watcher.latest().providers().getFirst().troubled());
     }
 
     private static long ms(long millis) {
