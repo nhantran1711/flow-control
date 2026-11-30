@@ -25,13 +25,14 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, List<ProviderSpec> providers) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
             Objects.requireNonNull(maxQueueWait, "flowcontrol.max-queue-wait");
             Objects.requireNonNull(routing, "flowcontrol.routing");
             Objects.requireNonNull(retry, "flowcontrol.retry");
+            Objects.requireNonNull(reconcile, "flowcontrol.reconcile");
 
             // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
             if (globalLimitPerSecond < 1) {
@@ -75,6 +76,26 @@ public class FlowControlConfig {
         public Duration delay(int retry, double random) {
             long cap = Math.min(maxDelay.toNanos(), baseDelay.toNanos() << Math.min(retry, 30));
             return Duration.ofNanos(cap / 2 + (long) (random * (cap / 2)));
+        }
+    }
+
+    /** `flowcontrol.reconcile`: how soon an UNKNOWN is first looked up, the longest gap between lookups, and when to give up on it. */
+    public record Reconcile(Duration firstCheck, Duration maxInterval, Duration giveUpAfter) {
+
+        public static final Reconcile DEFAULT = new Reconcile(Duration.ofMillis(100), Duration.ofSeconds(2), Duration.ofSeconds(60));
+
+        public Reconcile {
+            Objects.requireNonNull(firstCheck, "flowcontrol.reconcile.first-check");
+            Objects.requireNonNull(maxInterval, "flowcontrol.reconcile.max-interval");
+            Objects.requireNonNull(giveUpAfter, "flowcontrol.reconcile.give-up-after");
+            if (!firstCheck.isPositive() || maxInterval.compareTo(firstCheck) < 0 || giveUpAfter.compareTo(firstCheck) < 0) {
+                throw new IllegalArgumentException("flowcontrol.reconcile needs 0 < first-check <= max-interval and first-check <= give-up-after");
+            }
+        }
+
+        // The wait before lookup number `n` (0 = the first): first-check, doubling each time, at most max-interval
+        public Duration interval(int n) {
+            return Duration.ofNanos(Math.min(maxInterval.toNanos(), firstCheck.toNanos() << Math.min(n, 30)));
         }
     }
 
