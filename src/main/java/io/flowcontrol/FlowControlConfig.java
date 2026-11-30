@@ -68,6 +68,18 @@ public class FlowControlConfig {
         public Duration serviceTime() {
             return meanLatency.multipliedBy(2);
         }
+
+        // How many requests it can hold when fed through its queue, by Little's law: being worked on (rate x latency) plus the line (rate x slack)
+        public int slots(Duration timeout) {
+            double working = queueRatePerSecond() * meanLatency.toNanos() / 1e9;
+            double waiting = Math.max(0, queueRatePerSecond() * timeout.minus(serviceTime()).toNanos() / 1e9);
+            return Math.max(1, (int) Math.round(working + waiting));
+        }
+
+        // The weight a router uses: what it can hold for load-aware routers, its rate for the rest
+        public int weightFor(Router.Strategy strategy, Duration timeout) {
+            return strategy.loadAware() ? slots(timeout) : capacityPerSecond;
+        }
     }
 
     /** All providers as one bean; Spring calls close() on shutdown, which waits for their leftover work. */
@@ -94,14 +106,14 @@ public class FlowControlConfig {
         return new Providers(List.copyOf(all));
     }
 
-    // The router named in flowcontrol.routing; each provider is weighted by its capacity (settings and providers are in the same order)
+    // The router named in flowcontrol.routing, weighted to suit it (settings and providers are in the same order)
     @Bean
     Router router(Providers providers, Settings settings) {
         List<Router.Weighted> weighted = new ArrayList<>();
 
         // Build the weighted list in the same order as the settings, so the user can see which provider is which weight
         for (int i = 0; i < providers.all().size(); i++) {
-            weighted.add(new Router.Weighted(providers.all().get(i), settings.providers().get(i).capacityPerSecond()));
+            weighted.add(new Router.Weighted(providers.all().get(i), settings.providers().get(i).weightFor(settings.routing(), settings.timeout())));
         }
 
         
