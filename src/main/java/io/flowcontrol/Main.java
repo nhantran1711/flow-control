@@ -59,10 +59,12 @@ public class Main {
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
     private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover) {}
 
-    // Fixed weights, load-aware power of two, and the score (latency, errors, fee, congestion), all with week 2's queue
+    // Each row changes one thing from the row above, so neighbouring rows show that one effect
     private static final List<Setup> SETUPS = List.of(
+            new Setup("week 1: round robin", Router.Strategy.ROUND_ROBIN, Shedding.NONE, Duration.ZERO, false),
+            new Setup("week 2: + queue", Router.Strategy.ROUND_ROBIN, Shedding.QUEUE, Duration.ZERO, false),
             new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false),
-            new Setup("smooth + spill", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, true),
+            new Setup("power of two", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO, false),
             new Setup("scored", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, false),
             new Setup("scored + spill", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true));
 
