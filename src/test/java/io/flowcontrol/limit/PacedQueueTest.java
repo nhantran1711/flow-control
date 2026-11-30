@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -75,6 +76,70 @@ class PacedQueueTest {
         }
     }
 
+    // An interactive request goes ahead of a batch request that's been waiting less than the head start
+    @Test
+    void interactiveGoesAheadOfWaitingBatch() throws Exception {
+        PacedQueue queue = new PacedQueue(bucket, 5, Duration.ofSeconds(1));
+        queue.await(inMillis(1_000));
+        List<Priority> served = new CopyOnWriteArrayList<>();
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            executor.submit(() -> { if (queue.await(inMillis(2_000), Priority.BATCH)) served.add(Priority.BATCH); return null; });
+            awaitQueued(queue, 1);
+            executor.submit(() -> { if (queue.await(inMillis(2_000), Priority.INTERACTIVE)) served.add(Priority.INTERACTIVE); return null; });
+            awaitQueued(queue, 2);
+        }
+        assertEquals(List.of(Priority.INTERACTIVE, Priority.BATCH), served);
+    }
+
+    // Aging: a batch request that has already waited longer than the head start can't be overtaken any more
+    @Test
+    void batchThatWaitedLongerThanTheHeadStartIsNotOvertaken() throws Exception {
+        PacedQueue queue = new PacedQueue(new TokenBucket(5, 1), 5, Duration.ofMillis(10)); // a token every 200 ms: plenty of margin
+        queue.await(inMillis(1_000)); // the next token is 200 ms away
+        List<Priority> served = new CopyOnWriteArrayList<>();
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            executor.submit(() -> { if (queue.await(inMillis(2_000), Priority.BATCH)) served.add(Priority.BATCH); return null; });
+            awaitQueued(queue, 1);
+            Thread.sleep(25); // the batch request has now waited longer than the 10 ms head start
+            executor.submit(() -> { if (queue.await(inMillis(2_000), Priority.INTERACTIVE)) served.add(Priority.INTERACTIVE); return null; });
+            awaitQueued(queue, 2);
+        }
+        assertEquals(List.of(Priority.BATCH, Priority.INTERACTIVE), served);
+    }
+
+    // When the line is full, an interactive request bumps the batch one at the back, which is told straight away
+    @Test
+    void fullLineBumpsBatchForInteractive() throws Exception {
+        PacedQueue queue = new PacedQueue(bucket, 1, Duration.ofSeconds(1));
+        queue.await(inMillis(1_000));
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Boolean> batch = executor.submit(() -> queue.await(inMillis(2_000), Priority.BATCH));
+            awaitQueued(queue, 1);
+            Future<Boolean> interactive = executor.submit(() -> queue.await(inMillis(2_000), Priority.INTERACTIVE));
+
+            assertFalse(batch.get(30, TimeUnit.MILLISECONDS), "bumped, and told before the next token, not at its deadline");
+            assertTrue(interactive.get(1, TimeUnit.SECONDS));
+        }
+    }
+
+    // A full line of interactive requests refuses a batch newcomer: it doesn't outrank anyone
+    @Test
+    void fullLineRefusesBatchWhenEveryoneOutranksIt() throws Exception {
+        PacedQueue queue = new PacedQueue(bucket, 1, Duration.ofSeconds(1));
+        queue.await(inMillis(1_000));
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Boolean> interactive = executor.submit(() -> queue.await(inMillis(2_000), Priority.INTERACTIVE));
+            awaitQueued(queue, 1);
+
+            assertFalse(queue.await(inMillis(2_000), Priority.BATCH));
+            assertTrue(interactive.get(1, TimeUnit.SECONDS));
+        }
+    }
+
     // A request whose deadline passes in line is dropped, so it's never sent too late to finish
     @Test
     void expiredRequestIsDropped() throws InterruptedException {
@@ -137,10 +202,11 @@ class PacedQueueTest {
         }
     }
 
-    // A negative line length makes no sense, so it's a config error
+    // A negative line length or head start makes no sense, so it's a config error
     @Test
     void rejectsNegativeLine() {
         assertThrows(IllegalArgumentException.class, () -> new PacedQueue(bucket, -1));
+        assertThrows(IllegalArgumentException.class, () -> new PacedQueue(bucket, 1, Duration.ofMillis(-1)));
     }
 
     private static long inMillis(long millis) {
