@@ -72,10 +72,10 @@ public class Main {
     private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
     private static final Retry BUDGETED = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 0.1);
 
-    // Week 4's full system, without and with the AIMD controller adjusting each provider's rate
+    // Week 4's full system, without and with the controller's local-vs-systemic detection (AIMD off, as in the server)
     private static final List<Setup> SETUPS = List.of(
             new Setup("week 4", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, false),
-            new Setup("+ AIMD rates", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, true));
+            new Setup("+ systemic mode", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, true));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -166,23 +166,23 @@ public class Main {
         }
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
+        // The real engine, so spillover and idempotency are part of what's measured; the API's own limits are set out of the way
+        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), setup.retry(), FlowControlConfig.Reconcile.DEFAULT, FlowControlConfig.ControllerSettings.OFF, SPECS);
+        ChargeService service = new ChargeService(router, settings);
+
         // The control loop over the same providers, ticking every 100 ms during the run, as in the server
         List<Controller.Controlled> controlled = new ArrayList<>();
         for (int i = 0; i < routes.size(); i++) {
             controlled.add(new Controller.Controlled(routes.get(i).provider(), SPECS.get(i).meanLatency(), SPECS.get(i).capacityPerSecond()));
         }
 
-        // The controller is ticking in the background, so it can adjust each provider's rate while the load is running; the router sees the latest rate
-        Controller controller = new Controller(controlled, true);
+        // The controller is ticking in the background; in systemic trouble it holds the breakers and pauses retries (AIMD off, as in the server)
+        Controller controller = new Controller(controlled, false, List.of(group::hold, service::pauseRetries));
         ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor();
-        
+
         if (setup.controller()) {
             ticker.scheduleWithFixedDelay(controller::tickNow, 100, 100, TimeUnit.MILLISECONDS);
         }
-
-        // The real engine, so spillover and idempotency are part of what's measured; the API's own limits are set out of the way
-        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), setup.retry(), FlowControlConfig.Reconcile.DEFAULT, FlowControlConfig.ControllerSettings.OFF, SPECS);
-        ChargeService service = new ChargeService(router, settings);
 
         List<Routed> routed;
 
