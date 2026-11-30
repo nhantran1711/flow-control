@@ -1,5 +1,6 @@
 package io.flowcontrol.provider;
 
+import io.flowcontrol.limit.PacedQueue;
 import io.flowcontrol.limit.TokenBucket;
 import java.time.Duration;
 import java.util.Optional;

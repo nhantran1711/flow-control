@@ -57,6 +57,16 @@ public class FlowControlConfig {
                 throw new IllegalArgumentException(id + ".capacity-per-second must be at least 1");
             }
         }
+
+        // The rate to feed a provider through a queue: 90%, because one kept at 100% builds its own queue and times out (measured)
+        public int queueRatePerSecond() {
+            return Math.max(1, (int) (capacityPerSecond * 0.9));
+        }
+
+        // How long a charge needs at this provider: 2 x mean is about its P99 latency when it isn't saturated
+        public Duration serviceTime() {
+            return meanLatency.multipliedBy(2);
+        }
     }
 
     /** All providers as one bean; Spring calls close() on shutdown, which waits for their leftover work. */
@@ -75,7 +85,8 @@ public class FlowControlConfig {
         // Create a provider for each entry in the settings, and log what was created so the user can see it
         for (ProviderSpec spec : settings.providers()) {
             SimulatedProvider provider = SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait());
-            all.add(provider.limitedTo(spec.capacityPerSecond())); // never send more than it can handle
+            // Never send more than it can handle; a burst waits in line while there's still time to finish
+            all.add(provider.queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()));
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
         }
 
