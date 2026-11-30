@@ -6,6 +6,7 @@ import io.flowcontrol.engine.ChargeService.IdempotencyConflict;
 import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.ChargeOutcome;
 import java.time.Duration;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -114,6 +115,13 @@ public class ChargeController {
         };
 
         return ProblemDetail.forStatusAndDetail(status, e.getMessage());
+    }
+
+    // The idempotency store (Redis) can't be reached: fail closed, never charge without a record. Same key, retry later
+    @ExceptionHandler
+    ResponseEntity<ProblemDetail> onStoreUnavailable(DataAccessException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, "idempotency store unavailable; retry with the same key");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).header(HttpHeaders.RETRY_AFTER, "1").body(problem);
     }
 
     // The HTTP status tells the client what to do next; no default, so a new outcome won't compile until it's mapped
