@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.stereotype.Service;
 
 /** Charges through the router, at most once per idempotency key, and resolves UNKNOWN charges by asking the provider. */
@@ -73,6 +74,7 @@ public class ChargeService {
     private final Router router;
     private final Duration timeout;
     private final boolean spillover;
+    private final FlowControlConfig.Retry retry;
 
     // Most merchants tracked at once; a flood of made-up Merchant-Ids can't grow memory past this
     private static final int MAX_TRACKED_MERCHANTS = 10_000;
@@ -85,6 +87,7 @@ public class ChargeService {
         this.router = router;
         this.timeout = settings.timeout();
         this.spillover = settings.spillover();
+        this.retry = settings.retry();
         this.globalLimit = TokenBucket.perSecond(settings.globalLimitPerSecond());
         this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
@@ -113,9 +116,10 @@ public class ChargeService {
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }
 
-        // 4. We own the key: charge, spilling over to another provider if this one refuses for capacity
+        // 4. We own the key: charge, spilling over if a provider refuses for capacity and retrying elsewhere if one fails
         long start = System.nanoTime();
         Set<Provider> tried = new HashSet<>();
+        int retries = 0;
         ChargeResult result;
         while (true) {
             tried.add(provider);
