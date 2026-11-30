@@ -125,4 +125,64 @@ public interface Provider extends AutoCloseable {
             delegate.close();
         }
     }
+
+    /** A decorator with a circuit breaker: FAILED, UNKNOWN or a crash count against the provider; REJECTED counts for nothing. */
+    record Guarded(Provider delegate, CircuitBreaker breaker) implements Provider {
+
+        @Override
+        public String getId() {
+            return delegate.getId();
+        }
+
+        @Override
+        public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
+            return charge(idempotencyKey, amountCents, timeout, Priority.INTERACTIVE);
+        }
+
+        @Override
+        public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout, Priority priority) throws InterruptedException {
+            Optional<CircuitBreaker.Permit> permit = breaker.tryAcquire();
+            
+            // The breaker is open: the provider is refusing, so the charge is never sent and nothing is charged
+            if (permit.isEmpty()) {
+                return new ChargeResult(ChargeOutcome.REJECTED, null, Duration.ZERO); // breaker open: never sent, so another provider may take it
+            }
+
+            ChargeResult result;
+            try {
+                result = delegate.charge(idempotencyKey, amountCents, timeout, priority);
+            } catch (InterruptedException e) {
+                permit.get().cancel(); // we gave up, which says nothing about the provider
+                throw e;
+            } catch (RuntimeException e) {
+                permit.get().failure();
+                throw e;
+            }
+
+            // The provider answered, so the breaker can learn from it: FAILED and UNKNOWN count as failures, APPROVED and DECLINED as successes, REJECTED and THROTTLED as nothing
+            switch (result.outcome()) {
+                case FAILED, UNKNOWN -> permit.get().failure();       // broken, or didn't answer in time
+                case APPROVED, DECLINED -> permit.get().success();    // it answered properly (a decline is the bank's answer)
+                case REJECTED, THROTTLED -> permit.get().cancel();    // a capacity answer: no news about its health
+            }
+            return result;
+        }
+
+        // Lookups aren't charges and never pass through the breaker: an UNKNOWN must always be resolvable
+        @Override
+        public Optional<ChargeResult> lookup(String idempotencyKey) {
+            return delegate.lookup(idempotencyKey);
+        }
+
+        // While refusing, the provider looks full, so routers and spillover go elsewhere without trying it
+        @Override
+        public Stats stats() {
+            return delegate.stats().plusQueue(0, breaker.refusing());
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+    }
 }
