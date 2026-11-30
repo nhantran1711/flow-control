@@ -28,6 +28,11 @@ public class PacedQueue {
 
     // Waits for a token until deadlineNanos (a System.nanoTime() value); false if the line is full or the deadline passes
     public boolean await(long deadlineNanos) throws InterruptedException {
+        return await(deadlineNanos, Priority.INTERACTIVE);
+    }
+
+    // Waits for a token until deadlineNanos (a System.nanoTime() value); false if refused, bumped, or the deadline passes
+    public boolean await(long deadlineNanos, Priority priority) throws InterruptedException {
         lock.lock();
         try {
             // 1. Fast path: nobody waiting ahead of us and a token is there
@@ -35,17 +40,30 @@ public class PacedQueue {
                 return true;
             }
 
-            // 2. The line is full: refuse at once
+            // 2. Our place in line: interactive requests count as having arrived headStart earlier
+            long headStart = priority == Priority.INTERACTIVE ? headStartNanos : 0;
+            Waiter me = new Waiter(System.nanoTime() - headStart, nextSeq++);
+
+            // 3. The line is full: a newcomer that outranks the last one in line takes its place, otherwise it's refused
             if (line.size() >= maxQueued) {
-                return false;
+                Waiter last = line.stream().max(ORDER).orElse(null);
+                if (last == null || ORDER.compare(me, last) > 0) {
+                    return false;
+                }
+                line.remove(last);
+                last.bumped = true;
+                lineMoved.signalAll(); // so the bumped one finds out now, not at its deadline
             }
 
-            // 3. Join the back of the line and wait our turn, or until it's too late to be worth sending
-            Thread me = Thread.currentThread();
-            line.addLast(me);
+            // 4. Wait until we're at the front and a token is there, or until it's too late to be worth sending
+            line.add(me);
             try {
                 while (true) {
-                    boolean atFront = line.peekFirst() == me;
+                    if (me.bumped) {
+                        return false; // pushed out by a more urgent request: never sent, so nothing charged
+                    }
+
+                    boolean atFront = line.peek() == me;
                     if (atFront && bucket.tryAcquire()) {
                         return true;
                     }
