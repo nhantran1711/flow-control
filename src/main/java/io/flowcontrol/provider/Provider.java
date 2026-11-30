@@ -25,6 +25,23 @@ public interface Provider extends AutoCloseable {
     @Override
     void close();
 
+    /** A live snapshot of a provider's health, for routers: requests in flight, smoothed latency and error rate. */
+    record Stats(int inFlight, Duration latency, double errorRate, long samples) {
+
+        // Before anything is measured: nothing in flight, and no latency or error rate known yet
+        public static final Stats NONE = new Stats(0, Duration.ZERO, 0, 0);
+    }
+
+    // What's been measured about this provider; NONE unless a MeasuredProvider is somewhere in the stack
+    default Stats stats() {
+        return Stats.NONE;
+    }
+
+    // Wraps this provider so it measures every charge sent through it
+    default Provider measured() {
+        return new MeasuredProvider(this);
+    }
+
     // Wraps this provider so charges over the bucket's rate are refused here and never sent
     default Provider limitedBy(TokenBucket bucket) {
         return new RateLimited(this, new PacedQueue(bucket, 0), Duration.ZERO);
@@ -79,6 +96,12 @@ public interface Provider extends AutoCloseable {
         @Override
         public Optional<ChargeResult> lookup(String idempotencyKey) {
             return delegate.lookup(idempotencyKey);
+        }
+
+        // The limit adds no measurements of its own; the numbers come from the provider underneath
+        @Override
+        public Stats stats() {
+            return delegate.stats();
         }
 
         @Override
