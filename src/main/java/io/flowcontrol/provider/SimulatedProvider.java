@@ -133,6 +133,11 @@ public class SimulatedProvider implements Provider {
         return condition;
     }
 
+    // How many requests reached it at all, retries included (one per idempotency key it saw)
+    public int requestsReceived() {
+        return calls.size();
+    }
+
     // How many finished charges with this outcome are in the provider's own books
     public long countInLedger(ChargeOutcome outcome) {
         return calls.values().stream()
