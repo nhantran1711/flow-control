@@ -1,6 +1,7 @@
 package io.flowcontrol.provider;
 
 import io.flowcontrol.limit.PacedQueue;
+import io.flowcontrol.limit.Priority;
 import io.flowcontrol.limit.TokenBucket;
 import java.time.Duration;
 import java.util.Optional;
@@ -12,6 +13,11 @@ public interface Provider extends AutoCloseable {
 
     /** Charges once per idempotency key, waiting up to the timeout; UNKNOWN if no answer came in time. */
     ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException;
+
+    /** The same, with how urgent it is; only providers that queue use the priority, the rest ignore it. */
+    default ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout, Priority priority) throws InterruptedException {
+        return charge(idempotencyKey, amountCents, timeout);
+    }
 
     /** What happened to the request with this key: empty if it never arrived, UNKNOWN while it's still running. */
     Optional<ChargeResult> lookup(String idempotencyKey);
@@ -33,7 +39,8 @@ public interface Provider extends AutoCloseable {
     default Provider queuedTo(int perSecond, Duration timeout, Duration serviceTime) {
         Duration slack = timeout.minus(serviceTime); // the longest a request can wait and still be worth sending
         int maxQueued = slack.isPositive() ? (int) Math.round(perSecond * slack.toNanos() / 1e9) : 0; // more would expire anyway
-        return new RateLimited(this, new PacedQueue(TokenBucket.perSecond(perSecond), maxQueued), serviceTime);
+        Duration headStart = slack.isPositive() ? slack.dividedBy(2) : Duration.ZERO; // batch keeps half its slack once it can't be overtaken
+        return new RateLimited(this, new PacedQueue(TokenBucket.perSecond(perSecond), maxQueued, headStart), serviceTime);
     }
 
     /** A decorator: waits its turn in the queue first; a charge refused or expired there is REJECTED and charged nothing. */
@@ -46,11 +53,16 @@ public interface Provider extends AutoCloseable {
 
         @Override
         public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
+            return charge(idempotencyKey, amountCents, timeout, Priority.INTERACTIVE);
+        }
+
+        @Override
+        public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout, Priority priority) throws InterruptedException {
             long start = System.nanoTime();
 
             // After this moment the charge couldn't finish before the caller gives up, so sending it would only make an UNKNOWN
             long deadline = start + timeout.toNanos() - serviceTime.toNanos();
-            if (!queue.await(deadline)) {
+            if (!queue.await(deadline, priority)) {
                 return new ChargeResult(ChargeOutcome.REJECTED, null, since(start)); // never sent, so safe to retry
             }
 
