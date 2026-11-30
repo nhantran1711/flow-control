@@ -6,6 +6,17 @@ spring:
       host: localhost
       timeout: 200ms         # a command that takes longer fails, instead of hanging a charge (the default is 60 s)
       connect-timeout: 200ms
+  kafka: # used only when flowcontrol.batch-queue is kafka
+    bootstrap-servers: localhost:9092
+    consumer:
+      auto-offset-reset: earliest # a new group starts at the oldest batch charge still in the topic, not only new ones
+      max-poll-records: 100       # how many batch charges one consumer works on side by side
+    producer:
+      acks: all # 202 only once the broker has stored it
+      properties:
+        max.block.ms: 1000        # Kafka down: give up in about a second (503) instead of blocking the request for a minute
+        request.timeout.ms: 1000
+        delivery.timeout.ms: 2000
   threads:
     virtual:
       enabled: true # each HTTP request runs on its own virtual thread
@@ -34,6 +45,7 @@ flowcontrol:
     adaptive-rates: false # AIMD rates: measured no better than the fixed 90% here (step 32), so it only observes
   limit-store: local # local (each instance its own buckets) or redis (global and merchant limits shared by every instance)
   instances: 1 # how many instances share the providers: each feeds every provider 1/N of its rate
+  batch-queue: direct # direct (batch charged at once, like interactive) or kafka (queued, 202, charged by consumers)
   idempotency-store: memory # memory (this instance only) or redis (shared by every instance, survives restarts)
   # simulator-url: http://localhost:9090 # use the provider service (SimulatorServer) instead of providers in this process
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
