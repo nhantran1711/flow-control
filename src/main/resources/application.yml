@@ -32,6 +32,8 @@ flowcontrol:
     give-up-after: 60s   # then it's parked as a dead letter for a person to check (its key stays held)
   controller:
     adaptive-rates: false # AIMD rates: measured no better than the fixed 90% here (step 32), so it only observes
+  limit-store: local # local (each instance its own buckets) or redis (global and merchant limits shared by every instance)
+  instances: 1 # how many instances share the providers: each feeds every provider 1/N of its rate
   idempotency-store: memory # memory (this instance only) or redis (shared by every instance, survives restarts)
   # simulator-url: http://localhost:9090 # use the provider service (SimulatorServer) instead of providers in this process
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
