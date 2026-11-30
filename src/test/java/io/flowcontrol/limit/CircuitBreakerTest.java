@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.flowcontrol.limit.CircuitBreaker.Permit;
 import io.flowcontrol.limit.CircuitBreaker.State;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -239,6 +240,50 @@ class CircuitBreakerTest {
             }
             assertFalse(first.state() == State.OPEN && second.state() == State.OPEN, "both opened in round " + round);
         }
+    }
+
+    // Held (systemic trouble): an open member lets calls through and isn't refusing; outcomes meanwhile are ignored
+    @Test
+    void holdingKeepsEveryoneInService() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker first = member(group), second = member(group);
+        fail(first, 5);
+        assertEquals(State.OPEN, first.state());
+
+        group.hold(true);
+        assertFalse(first.refusing());
+        first.tryAcquire().orElseThrow().failure();
+        fail(second, 20);
+        assertEquals(State.CLOSED, second.state(), "nobody may open while held");
+
+        group.hold(false);
+        assertTrue(first.refusing(), "released: the open breaker is open again");
+    }
+
+    // Calls let through just before the hold but reported during it can't open a breaker either, even with a healthy member around
+    @Test
+    void holdingBlocksOpeningFromEarlierCalls() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker failing = member(group), other = member(group), healthy = member(group);
+        
+        // 10 healthy calls to make the group healthy, then 5 failing calls to open the failing member
+        for (int i = 0; i < 10; i++)  {
+            healthy.tryAcquire().orElseThrow().success();
+        }
+
+        List<Permit> early = new ArrayList<>();
+        
+        // 5 failing calls to the failing member, but not reported yet
+        for (int i = 0; i < 5; i++)  {
+            early.add(failing.tryAcquire().orElseThrow()); // let through before the hold
+        }
+
+        // The group is held, so the failing member can't open even when the early calls are reported
+        group.hold(true);
+        early.forEach(Permit::failure);
+
+        assertEquals(State.CLOSED, failing.state());
+        assertFalse(other.refusing());
     }
 
     // Each permit is reported once; a second report is a bug in the caller

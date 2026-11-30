@@ -182,7 +182,7 @@ class PacedQueueTest {
     // An expired request at the front doesn't hold up the ones behind it
     @Test
     void expiredFrontDoesNotBlockTheRest() throws Exception {
-        PacedQueue queue = new PacedQueue(bucket, 5);
+        PacedQueue queue = new PacedQueue(new TokenBucket(5, 1), 5); // a token every 200 ms: the impatient one surely expires first
         queue.await(inMillis(1_000));
 
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
