@@ -176,18 +176,18 @@ class RouterTest {
     // Each config strategy builds the router that behaves like it; round robin and random ignore the weights
     @Test
     void strategyBuildsTheMatchingRouter() {
-        Router roundRobin = Router.create(Router.Strategy.ROUND_ROBIN, weighted());
+        Router roundRobin = Router.create(Router.Strategy.ROUND_ROBIN, weighted(), Duration.ofMillis(250));
         assertEquals(List.of(a, b, c), List.of(roundRobin.pick(), roundRobin.pick(), roundRobin.pick()));
 
-        Router smooth = Router.create(Router.Strategy.SMOOTH_WEIGHTED, weighted());
+        Router smooth = Router.create(Router.Strategy.SMOOTH_WEIGHTED, weighted(), Duration.ofMillis(250));
         List<String> sequence = new ArrayList<>();
         for (int i = 0; i < 10; i++) sequence.add(smooth.pick().getId());
         assertEquals(List.of("a", "b", "c", "a", "a", "b", "a", "c", "b", "a"), sequence);
 
-        int weightedShare = count(Router.create(Router.Strategy.WEIGHTED_RANDOM, weighted()), 30_000).get(a);
+        int weightedShare = count(Router.create(Router.Strategy.WEIGHTED_RANDOM, weighted(), Duration.ofMillis(250)), 30_000).get(a);
         assertTrue(Math.abs(weightedShare - 15_000) < 900, "weighted random gives a about half, got " + weightedShare);
 
-        int randomShare = count(Router.create(Router.Strategy.RANDOM, weighted()), 30_000).get(a);
+        int randomShare = count(Router.create(Router.Strategy.RANDOM, weighted(), Duration.ofMillis(250)), 30_000).get(a);
         assertTrue(Math.abs(randomShare - 10_000) < 600, "random gives a about a third, got " + randomShare);
     }
 
@@ -298,6 +298,88 @@ class RouterTest {
         }
     }
 
+    private static final Duration TIMEOUT = Duration.ofMillis(250);
+
+    // The score adds its parts: latency above normal / timeout + 4 x errors + 0.5 x fee / dearest fee + (in flight + queued + 1) / slots
+    @Test
+    void scoreAddsUpTheParts() {
+        Loaded p = new Loaded("p", 4, 0, false, 125, 0.1);
+
+        double score = Router.score(new Router.Weighted(p, 10, 2, Duration.ofMillis(50)), Router.ScoreWeights.DEFAULT, TIMEOUT, 4);
+        assertEquals(0.3 + 0.4 + 0.25 + 0.5, score, 1e-9); // (125 - 50) / 250 = 0.3
+    }
+
+    // A provider that's slow by nature but at its normal isn't penalised: only slowness beyond normal counts
+    @Test
+    void naturallySlowerButHealthyIsNotPenalised() {
+        Loaded slowByNature = new Loaded("slow-by-nature", 2, 0, false, 120, 0), fast = new Loaded("fast", 2, 0, false, 50, 0);
+
+        double slow = Router.score(new Router.Weighted(slowByNature, 40, 0, Duration.ofMillis(120)), Router.ScoreWeights.DEFAULT, TIMEOUT, 0);
+        double quick = Router.score(new Router.Weighted(fast, 40, 0, Duration.ofMillis(50)), Router.ScoreWeights.DEFAULT, TIMEOUT, 0);
+        assertEquals(quick, slow, 1e-9);
+    }
+
+    // A provider that fails often is avoided; it only gets exploration traffic (about 5% / 2)
+    @Test
+    void scoredAvoidsAFailingProvider() {
+        Loaded healthy = new Loaded("healthy", 2, 0, false, 80, 0), failing = new Loaded("failing", 2, 0, false, 80, 0.5);
+
+        int share = count(Router.scored(List.of(new Router.Weighted(healthy, 40), new Router.Weighted(failing, 40)), Router.ScoreWeights.DEFAULT, TIMEOUT), 10_000)
+                .getOrDefault(failing, 0);
+        assertTrue(share > 100 && share < 450, "about 2.5% exploration, got " + share);
+    }
+
+    // Fast failures don't make a provider look light any more: errors outweigh its emptier queue
+    @Test
+    void fastFailuresAreNotABlackHole() {
+        Loaded busyHealthy = new Loaded("busy", 30, 0, false, 80, 0), idleFailing = new Loaded("idle-failing", 1, 0, false, 10, 0.5);
+
+        int share = count(Router.scored(List.of(new Router.Weighted(busyHealthy, 40), new Router.Weighted(idleFailing, 40)), Router.ScoreWeights.DEFAULT, TIMEOUT), 10_000)
+                .getOrDefault(idleFailing, 0);
+        assertTrue(share < 450, "only exploration, got " + share);
+    }
+
+    // A provider that has slowed down is avoided
+    @Test
+    void scoredAvoidsASlowProvider() {
+        Loaded fast = new Loaded("fast", 2, 0, false, 80, 0), slow = new Loaded("slow", 2, 0, false, 400, 0); // both normally 80 ms
+        Duration normal = Duration.ofMillis(80);
+
+        int share = count(Router.scored(List.of(new Router.Weighted(fast, 40, 0, normal), new Router.Weighted(slow, 40, 0, normal)), Router.ScoreWeights.DEFAULT, TIMEOUT), 10_000)
+                .getOrDefault(slow, 0);
+        assertTrue(share < 450, "only exploration, got " + share);
+    }
+
+    // When everything else is equal, the cheaper provider wins
+    @Test
+    void scoredPrefersTheCheaperProvider() {
+        Loaded cheap = new Loaded("cheap", 2, 0, false, 80, 0), dear = new Loaded("dear", 2, 0, false, 80, 0);
+
+        int share = count(Router.scored(List.of(new Router.Weighted(cheap, 40, 2.5, Duration.ZERO), new Router.Weighted(dear, 40, 3.1, Duration.ZERO)), Router.ScoreWeights.DEFAULT, TIMEOUT), 10_000)
+                .getOrDefault(cheap, 0);
+        assertTrue(share > 9_500, "all but exploration, got " + share);
+    }
+
+    // Exploration: even the worst provider gets a little traffic, so its numbers stay fresh and a recovery can be noticed
+    @Test
+    void scoredStillExploresTheWorst() {
+        Loaded good = new Loaded("good", 1, 0, false, 50, 0), ok = new Loaded("ok", 1, 0, false, 80, 0), awful = new Loaded("awful", 1, 0, false, 240, 1.0);
+        Router router = Router.scored(List.of(new Router.Weighted(good, 40), new Router.Weighted(ok, 40), new Router.Weighted(awful, 40)), Router.ScoreWeights.DEFAULT, TIMEOUT);
+
+        int share = count(router, 30_000).getOrDefault(awful, 0);
+        assertTrue(share > 250 && share < 800, "about 5% / 3, got " + share);
+    }
+
+    // A provider that would refuse right now is avoided by the score too
+    @Test
+    void scoredAvoidsAFullProvider() {
+        Loaded full = new Loaded("full", 0, 3, true, 50, 0), busy = new Loaded("busy", 30, 10, false, 80, 0);
+
+        int share = count(Router.scored(List.of(new Router.Weighted(full, 40), new Router.Weighted(busy, 40)), Router.ScoreWeights.DEFAULT, TIMEOUT), 10_000)
+                .getOrDefault(full, 0);
+        assertTrue(share < 450, "only exploration, got " + share);
+    }
+
     private static Map<Provider, Integer> count(Router router, int picks) {
         Map<Provider, Integer> counts = new HashMap<>();
         for (int i = 0; i < picks; i++) counts.merge(router.pick(), 1, Integer::sum);
@@ -314,8 +396,12 @@ class RouterTest {
         }
 
         Loaded(String id, int inFlight, int queued, boolean full) {
+            this(id, inFlight, queued, full, 0, 0);
+        }
+
+        Loaded(String id, int inFlight, int queued, boolean full, long latencyMs, double errorRate) {
             this.id = id;
-            this.stats = new Stats(inFlight, queued, full, Duration.ZERO, 0, 0);
+            this.stats = new Stats(inFlight, queued, full, Duration.ofMillis(latencyMs), errorRate, 100);
         }
 
         @Override public String getId() { return id; }
