@@ -57,16 +57,14 @@ public class Main {
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover) {}
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, boolean breaker) {}
 
-    // Each row changes one thing from the row above, so neighbouring rows show that one effect
+    // The breaker on and off, with a router that can't see errors (smooth weighted) and one that can (scored + spill, the default)
     private static final List<Setup> SETUPS = List.of(
-            new Setup("week 1: round robin", Router.Strategy.ROUND_ROBIN, Shedding.NONE, Duration.ZERO, false),
-            new Setup("week 2: + queue", Router.Strategy.ROUND_ROBIN, Shedding.QUEUE, Duration.ZERO, false),
-            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false),
-            new Setup("power of two", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO, false),
-            new Setup("scored", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, false),
-            new Setup("scored + spill", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true));
+            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, false),
+            new Setup("smooth + breaker", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true),
+            new Setup("scored + spill", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false),
+            new Setup("... + breaker", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -93,7 +91,9 @@ public class Main {
             new Load("900/s, B 4x slower from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
                     List.of(new Fault("provider-b", Duration.ofSeconds(1), Duration.ofSeconds(2), 4, 0.005))),
             new Load("900/s, C fails half its charges from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
-                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.5))));
+                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.5))),
+            new Load("900/s, C stops answering (20x slower: every charge times out) from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
+                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 20, 0.0001))));
 
     // What one run measured
     private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double fee) {}
@@ -132,7 +132,8 @@ public class Main {
                 case REJECT_90 -> provider.limitedTo(spec.queueRatePerSecond());
                 case QUEUE -> provider.measured().queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime()); // as in the server
             };
-            Provider seen = setup.statsAge().isPositive() ? new StaleStats(route, setup.statsAge()) : route;
+            Provider guardedRoute = setup.breaker() ? route.guarded() : route; // the breaker outside the queue, as in the server
+            Provider seen = setup.statsAge().isPositive() ? new StaleStats(guardedRoute, setup.statsAge()) : guardedRoute;
             routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT), spec.feePercent(), spec.meanLatency())); // as in the server
         }
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
