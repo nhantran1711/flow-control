@@ -11,12 +11,25 @@ services:
       interval: 2s
       retries: 30
 
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"] # AOF: every write logged to disk, so a restart keeps held keys (UNKNOWNs above all)
+    volumes: ["redis-data:/data"]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
   flowcontrol-1: &flowcontrol # an anchor: flowcontrol-2 reuses this block and changes only its host port
     build: .
     image: flowcontrol:dev
     environment:
       FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
       FLOWCONTROL_MERCHANTLIMITPERSECOND: ${MERCHANT_LIMIT:-200} # MERCHANT_LIMIT=5 docker compose up ... to make the limit visible in a demo
+      FLOWCONTROL_IDEMPOTENCYSTORE: redis # idempotency records shared by both instances (step 39)
+      SPRING_DATA_REDIS_HOST: redis
+      MANAGEMENT_HEALTH_REDIS_ENABLED: "true" # not healthy without its store
     ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
@@ -25,6 +38,8 @@ services:
     depends_on:
       simulator:
         condition: service_healthy # don't start sending charges before the providers answer
+      redis:
+        condition: service_healthy
 
   flowcontrol-2:
     <<: *flowcontrol
@@ -39,3 +54,6 @@ services:
         condition: service_healthy
       flowcontrol-2:
         condition: service_healthy
+
+volumes:
+  redis-data: # survives docker compose down (but not down -v)
