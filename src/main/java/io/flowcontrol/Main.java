@@ -10,6 +10,7 @@ import io.flowcontrol.routing.Router;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -20,7 +21,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.LongUnaryOperator;
 
-/** The week 2 benchmark: each traffic pattern against each way of handling overload, repeated to show how noisy the numbers are. */
+/** The benchmark: each traffic pattern against each setup (router + overload handling), repeated to show how noisy the numbers are. */
 public class Main {
 
     // How long the caller waits for a provider's answer before giving up
@@ -46,16 +47,19 @@ public class Main {
     // One charge's result, which provider it was sent to, and how urgent it was
     private record Routed(Provider provider, Priority priority, ChargeResult result) {}
 
-    // What happens to traffic over a provider's capacity: week 1, step 11, step 11 with week 2's 90% headroom (to tell the two effects apart), week 2
-    private enum Shedding {
-        NONE("week 1: no limits"), REJECT("step 11: reject at 100%"), REJECT_90("reject at 90%"), QUEUE("week 2: queue + priority");
+    // What happens to traffic over a provider's capacity: none (week 1), reject at 100% (step 11) or 90%, or week 2's queue + priority
+    private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
-        private final String label;
+    // One row of the benchmark: which router, and how overload is handled
+    private record Setup(String label, Router.Strategy routing, Shedding shedding) {}
 
-        Shedding(String label) {
-            this.label = label;
-        }
-    }
+    // Week 1's baseline, then week 2's queue under each router, so only the router changes between those rows
+    private static final List<Setup> SETUPS = List.of(
+            new Setup("week 1: round robin, no limits", Router.Strategy.ROUND_ROBIN, Shedding.NONE),
+            new Setup("round robin + queue", Router.Strategy.ROUND_ROBIN, Shedding.QUEUE),
+            new Setup("random + queue", Router.Strategy.RANDOM, Shedding.QUEUE),
+            new Setup("weighted random + queue", Router.Strategy.WEIGHTED_RANDOM, Shedding.QUEUE),
+            new Setup("smooth weighted + queue", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy) {}
@@ -71,16 +75,16 @@ public class Main {
     private record Metrics(double rejected, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected) {}
 
     public static void main(String[] args) throws Exception {
-        System.out.printf("Round robin, timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
+        System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
                 TIMEOUT.toMillis(), RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
 
         for (Load load : LOADS) {
-            Map<Shedding, List<Metrics>> results = new EnumMap<>(Shedding.class);
+            Map<Setup, List<Metrics>> results = new LinkedHashMap<>();
 
             // Modes take turns within each repeat, so a slow moment on this machine doesn't all land on one mode
             for (int run = 0; run < REPEATS; run++) {
-                for (Shedding mode : Shedding.values()) {
-                    results.computeIfAbsent(mode, m -> new ArrayList<>()).add(runLoad(load, mode));
+                for (Setup setup : SETUPS) {
+                    results.computeIfAbsent(setup, s -> new ArrayList<>()).add(runLoad(load, setup));
                     System.err.print(".");
                 }
             }
@@ -89,23 +93,24 @@ public class Main {
         }
     }
 
-    // Run one load through a round-robin router against fresh providers, so their ledgers only hold this run
-    private static Metrics runLoad(Load load, Shedding mode) throws Exception {
+    // Run one load through the setup's router against fresh providers, so their ledgers only hold this run
+    private static Metrics runLoad(Load load, Setup setup) throws Exception {
         List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
 
         // With limits, each provider sits behind a token bucket at its capacity; excess is refused, or waits while there's time
-        List<Provider> routes = new ArrayList<>();
+        List<Router.Weighted> routes = new ArrayList<>();
         for (int i = 0; i < providers.size(); i++) {
             SimulatedProvider provider = providers.get(i);
             ProviderSpec spec = SPECS.get(i);
-            routes.add(switch (mode) {
+            Provider route = switch (setup.shedding()) {
                 case NONE -> provider;
                 case REJECT -> provider.limitedTo(spec.capacityPerSecond());
                 case REJECT_90 -> provider.limitedTo(spec.queueRatePerSecond());
                 case QUEUE -> provider.queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime());
-            });
+            };
+            routes.add(new Router.Weighted(route, spec.capacityPerSecond())); // weighted by capacity, as in the server
         }
-        Router router = Router.roundRobin(routes);
+        Router router = Router.create(setup.routing(), routes);
 
         List<Routed> routed;
 
@@ -198,14 +203,14 @@ public class Main {
     }
 
     // One table per load: a row per mode, each cell the median and the range over the repeats
-    private static void printSummary(Load load, Map<Shedding, List<Metrics>> results) {
+    private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-25s %-20s %-18s %-20s %-16s %-20s %s%n",
+        System.out.printf("  %-31s %-20s %-18s %-20s %-16s %-20s %s%n",
                 "", "rejected", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected");
 
-        for (Shedding mode : Shedding.values()) {
-            List<Metrics> runs = results.get(mode);
-            System.out.printf("  %-25s %-20s %-18s %-20s %-16s %-20s %s%n", mode.label,
+        for (Setup setup : SETUPS) {
+            List<Metrics> runs = results.get(setup);
+            System.out.printf("  %-31s %-20s %-18s %-20s %-16s %-20s %s%n", setup.label(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
                     spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"));
