@@ -13,6 +13,7 @@ import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -60,15 +61,16 @@ public class Main {
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
     private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, boolean breaker, Retry retry) {}
 
-    // Step 26's retries: up to 2, waiting 5-10 ms then 10-20 ms
-    private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50));
+    // Step 26's retries (up to 2, waiting 5-10 ms then 10-20 ms) without a budget worth the name, and with step 27's 10% budget
+    private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
+    private static final Retry BUDGETED = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 0.1);
 
-    // The breaker on and off, with a router that can't see errors (smooth weighted) and one that can (scored + spill, the default)
+    // One change per row, all scored + spill: no retries, retries without a budget, with the 10% budget, then with the breaker too
     private static final List<Setup> SETUPS = List.of(
-            new Setup("smooth + breaker", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true, Retry.NONE),
-            new Setup("... + retries", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false, true, RETRIES),
-            new Setup("scored+spill+brk", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, Retry.NONE),
-            new Setup("... + retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, RETRIES));
+            new Setup("no retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, Retry.NONE),
+            new Setup("retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, RETRIES),
+            new Setup("+ budget", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, false, BUDGETED),
+            new Setup("+ breaker", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, true, BUDGETED));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -97,7 +99,11 @@ public class Main {
             new Load("900/s, C fails half its charges from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
                     List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.5))),
             new Load("900/s, C stops answering (20x slower: every charge times out) from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
-                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 20, 0.0001))));
+                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 20, 0.0001))),
+            new Load("900/s, everyone is flaky: every provider fails 40% from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
+                    List.of(new Fault("provider-a", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4),
+                            new Fault("provider-b", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4),
+                            new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4))));
 
     // What one run measured
     private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double sendsPerCharge) {}
@@ -106,7 +112,11 @@ public class Main {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
                 TIMEOUT.toMillis(), RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
 
-        for (Load load : LOADS) {
+        // With arguments, only the loads whose name contains one of them, e.g. `Main flaky 2,000`
+        List<Load> chosen = args.length == 0 ? LOADS
+                : LOADS.stream().filter(l -> Arrays.stream(args).anyMatch(a -> l.name().contains(a))).toList();
+
+        for (Load load : chosen) {
             Map<Setup, List<Metrics>> results = new LinkedHashMap<>();
 
             // Modes take turns within each repeat, so a slow moment on this machine doesn't all land on one mode
