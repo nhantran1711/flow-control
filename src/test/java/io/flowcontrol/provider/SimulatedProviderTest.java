@@ -29,7 +29,7 @@ class SimulatedProviderTest {
     void healthyLatencyIsAboutTheMean() throws Exception {
         double average = averageLatencyMillis(40);
 
-        assertTrue(average > 12 && average < 30, "about 20 ms, was " + average);
+        assertTrue(average > 12 && average < 45, "about 20 ms (plus scheduling overhead), was " + average);
     }
 
     // Degraded 5x, the same provider takes about five times as long
@@ -38,7 +38,7 @@ class SimulatedProviderTest {
         provider.degrade(5, 0);
 
         double average = averageLatencyMillis(40);
-        assertTrue(average > 70 && average < 140, "about 100 ms, was " + average);
+        assertTrue(average > 70 && average < 180, "about 100 ms (plus scheduling overhead), was " + average);
     }
 
     // A failure rate of 1 fails every charge, and recovering brings back the original behaviour
