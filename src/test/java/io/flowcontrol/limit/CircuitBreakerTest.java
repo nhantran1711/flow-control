@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.flowcontrol.limit.CircuitBreaker.Permit;
 import io.flowcontrol.limit.CircuitBreaker.State;
 import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -139,6 +141,104 @@ class CircuitBreakerTest {
         first.success();
         second.success();
         assertEquals(State.CLOSED, breaker.state());
+    }
+
+    // Two breakers in a group: same settings as `breaker`, sharing the fake clock
+    private CircuitBreaker member(CircuitBreaker.Group group) {
+        return new CircuitBreaker(10, 5, 0.5, Duration.ofSeconds(1), 2, now::get, group);
+    }
+
+    private static void fail(CircuitBreaker b, int count) {
+        for (int i = 0; i < count; i++) {
+            b.tryAcquire().ifPresent(Permit::failure);
+        }
+    }
+
+    // When the others are failing too, the problem is everywhere: nobody opens, since that would only remove capacity
+    @Test
+    void groupOpensNobodyWhenEveryoneIsFailing() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker first = member(group), second = member(group);
+
+        // Both settle around 40% failed: below the 50% threshold, but not healthy (above 25%)
+        for (CircuitBreaker b : List.of(first, second)) {
+            for (int i = 0; i < 6; i++) b.tryAcquire().orElseThrow().success();
+            fail(b, 4);
+        }
+        fail(first, 5); // first crosses 50%, but second isn't healthy enough to take over
+
+        assertEquals(State.CLOSED, first.state());
+        assertEquals(State.CLOSED, second.state());
+    }
+
+    // When only one is failing and another is healthy, the failing one opens as usual
+    @Test
+    void groupOpensTheOneThatIsWorse() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker failing = member(group), healthy = member(group);
+        for (int i = 0; i < 10; i++) healthy.tryAcquire().orElseThrow().success();
+
+        fail(failing, 5);
+        assertEquals(State.OPEN, failing.state());
+    }
+
+    // The last member still in service never opens: a degraded provider beats refusing everything
+    @Test
+    void groupNeverOpensTheLastOneStanding() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker first = member(group), second = member(group);
+
+        fail(first, 5);
+        assertEquals(State.OPEN, first.state());
+        fail(second, 20);
+        assertEquals(State.CLOSED, second.state(), "first is out, so second keeps serving");
+        assertFalse(second.refusing());
+    }
+
+    // Once the first is back in service, the second may open
+    @Test
+    void anotherMayOpenOnceOneIsBack() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker first = member(group), second = member(group);
+        fail(first, 5);
+        advance(1_000);
+        first.tryAcquire().orElseThrow().success();
+        first.tryAcquire().orElseThrow().success();
+        assertEquals(State.CLOSED, first.state());
+
+        fail(second, 5);
+        assertEquals(State.OPEN, second.state());
+    }
+
+    // A member that's out and fails its trial stays out; the group doesn't let the other open meanwhile
+    @Test
+    void aFailedTrialKeepsItOutAndTheOtherIn() {
+        CircuitBreaker.Group group = new CircuitBreaker.Group();
+        CircuitBreaker first = member(group), second = member(group);
+        fail(first, 5);
+        advance(1_000);
+        first.tryAcquire().orElseThrow().failure(); // half-open trial fails: back to open
+
+        fail(second, 20);
+        assertEquals(State.OPEN, first.state());
+        assertEquals(State.CLOSED, second.state());
+    }
+
+    // Two members failing at the same moment can't both open: the group's check and count happen together
+    @Test
+    void neverAllOpenEvenWhenTheyTripTogether() throws Exception {
+        for (int round = 0; round < 200; round++) {
+            CircuitBreaker.Group group = new CircuitBreaker.Group();
+            CircuitBreaker first = member(group), second = member(group);
+            CountDownLatch go = new CountDownLatch(1);
+
+            try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                executor.submit(() -> { go.await(); fail(first, 20); return null; });
+                executor.submit(() -> { go.await(); fail(second, 20); return null; });
+                go.countDown();
+            }
+            assertFalse(first.state() == State.OPEN && second.state() == State.OPEN, "both opened in round " + round);
+        }
     }
 
     // Each permit is reported once; a second report is a bug in the caller
