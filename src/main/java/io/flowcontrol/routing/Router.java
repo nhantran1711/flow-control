@@ -16,6 +16,30 @@ public interface Router {
     /** Picks the provider for the next charge. */
     Provider pick();
 
+    /** A provider and its share of the traffic, e.g. its capacity per second. */
+    record Weighted(Provider provider, int weight) {
+
+        public Weighted {
+            if (weight < 1) {
+                throw new IllegalArgumentException("weight must be at least 1, was " + weight + " for " + provider.getId());
+            }
+        }
+    }
+
+    /** The routers to choose from in config, e.g. {@code flowcontrol.routing: smooth-weighted}. */
+    enum Strategy { ROUND_ROBIN, RANDOM, WEIGHTED_RANDOM, SMOOTH_WEIGHTED }
+
+    // Builds the router for a strategy; the ones that ignore weights just use the providers
+    static Router create(Strategy strategy, List<Weighted> providers) {
+        List<Provider> plain = providers.stream().map(Weighted::provider).toList();
+        return switch (strategy) {
+            case ROUND_ROBIN -> roundRobin(plain);
+            case RANDOM -> random(plain);
+            case WEIGHTED_RANDOM -> weightedRandom(providers);
+            case SMOOTH_WEIGHTED -> smoothWeighted(providers);
+        };
+    }
+
     /**
      * Takes turns: A, B, C, A, B, C... Every provider gets an equal share,
      * however big or busy it is.
