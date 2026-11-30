@@ -4,7 +4,9 @@ import io.flowcontrol.control.Controller;
 import io.flowcontrol.engine.AttemptStore;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.RedisAttemptStore;
+import io.flowcontrol.limit.Admission;
 import io.flowcontrol.limit.CircuitBreaker;
+import io.flowcontrol.limit.RedisAdmission;
 import io.flowcontrol.provider.HttpProvider;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
@@ -33,7 +35,7 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, ControllerSettings controller, List<ProviderSpec> providers, URI simulatorUrl) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, ControllerSettings controller, List<ProviderSpec> providers, URI simulatorUrl, int instances) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
@@ -57,6 +59,12 @@ public class FlowControlConfig {
             }
 
             providers = List.copyOf(providers); // immutable, so nobody can change the settings after startup
+
+            // How many instances share the providers; left out of the yml binds as 0, meaning just this one
+            if (instances < 0) {
+                throw new IllegalArgumentException("flowcontrol.instances cannot be negative");
+            }
+            instances = Math.max(1, instances);
         }
     }
 
@@ -173,7 +181,9 @@ public class FlowControlConfig {
                     : new HttpProvider(spec.id(), settings.simulatorUrl());
             // Never send more than it can handle; a burst waits in line while there's still time to finish
             // Measured inside the limit (only what was really sent); the breaker outside it, so an open breaker refuses before queueing
-            all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()).guarded(breakers));
+            // Each of N instances feeds the provider 1/N of the rate, so together they stay at 90% (split, not shared: no Redis on every send)
+            int rate = Math.max(1, spec.queueRatePerSecond() / settings.instances());
+            all.add(provider.measured().queuedTo(rate, settings.timeout(), spec.serviceTime()).guarded(breakers));
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}, at {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate(), settings.simulatorUrl() == null ? "in process" : settings.simulatorUrl());
         }
 
@@ -193,6 +203,21 @@ public class FlowControlConfig {
     AttemptStore redisAttemptStore(StringRedisTemplate redis, Providers providers) {
         log.info("Idempotency records: in Redis (shared by every instance)");
         return new RedisAttemptStore(redis, providers.all());
+    }
+
+    // flowcontrol.limit-store: local (default) gives this instance its own buckets; redis shares them, so N instances admit the limit once
+    @Bean
+    @ConditionalOnProperty(name = "flowcontrol.limit-store", havingValue = "local", matchIfMissing = true)
+    Admission localAdmission(Settings settings) {
+        log.info("Limits: local to this instance ({}/s global, {}/s per merchant)", settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
+        return new Admission.Local(settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "flowcontrol.limit-store", havingValue = "redis")
+    Admission redisAdmission(StringRedisTemplate redis, Settings settings) {
+        log.info("Limits: shared in Redis ({}/s global, {}/s per merchant, across all instances)", settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
+        return new RedisAdmission(redis, settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
     }
 
     // The router named in flowcontrol.routing, weighted to suit it (settings and providers are in the same order)
