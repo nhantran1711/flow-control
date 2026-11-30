@@ -1,5 +1,6 @@
 package io.flowcontrol;
 
+import io.flowcontrol.control.Controller;
 import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
@@ -176,5 +177,18 @@ public class FlowControlConfig {
         
         log.info("Routing: {}", settings.routing());
         return Router.create(settings.routing(), weighted, settings.timeout());
+    }
+
+    // The control loop over every provider, each judged against its configured mean latency (settings and providers in the same order)
+    @Bean
+    Controller controller(Providers providers, Settings settings) {
+        List<Controller.Controlled> controlled = new ArrayList<>();
+
+        // Build the controlled list in the same order as the settings, so the user can see which provider is which latency
+        for (int i = 0; i < providers.all().size(); i++) {
+            controlled.add(new Controller.Controlled(providers.all().get(i), settings.providers().get(i).meanLatency()));
+        }
+        
+        return new Controller(controlled);
     }
 }
