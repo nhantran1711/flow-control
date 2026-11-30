@@ -128,8 +128,22 @@ public class ChargeService {
                 throw e;
             }
 
-            // Spillover only after REJECTED (refused for capacity, nothing charged); never after FAILED (a retry) or UNKNOWN (maybe charged)
-            Provider next = spillover && result.outcome() == ChargeOutcome.REJECTED && timeLeft(start) ? router.pickOther(tried) : null;
+            // Both REJECTED and FAILED charged nothing, so another provider may try: REJECTED spills over at once,
+            // FAILED is retried after a backoff. UNKNOWN never moves: it may already be charged
+            boolean spill = spillover && result.outcome() == ChargeOutcome.REJECTED;
+            boolean again = result.outcome() == ChargeOutcome.FAILED && retries < retry.maxRetries();
+            if (!(spill || again) || !timeLeft(start)) {
+                break;
+            }
+            if (again) {
+                Duration wait = retry.delay(retries, ThreadLocalRandom.current().nextDouble());
+                if (!timeLeft(start, wait)) {
+                    break; // the wait alone would use up the caller's time
+                }
+                retries++;
+                Thread.sleep(wait);
+            }
+            Provider next = router.pickOther(tried);
             if (next == null) {
                 break;
             }
@@ -155,7 +169,12 @@ public class ChargeService {
     }
 
     private boolean timeLeft(long startNanos) {
-        return System.nanoTime() - startNanos < timeout.toNanos();
+        return timeLeft(startNanos, Duration.ZERO);
+    }
+
+    // True if, after waiting `wait`, some of the caller's timeout would still be left
+    private boolean timeLeft(long startNanos, Duration wait) {
+        return System.nanoTime() - startNanos + wait.toNanos() < timeout.toNanos();
     }
 
     // How long a throttled merchant should wait before trying again: until both its own and the global limit allow it
