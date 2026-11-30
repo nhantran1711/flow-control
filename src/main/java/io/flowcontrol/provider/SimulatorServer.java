@@ -3,6 +3,7 @@ package io.flowcontrol.provider;
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
 import io.flowcontrol.FlowControlConfig.Settings;
 import java.time.Duration;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -67,6 +68,16 @@ public class SimulatorServer {
         @GetMapping("/charges")
         ResponseEntity<Answer> lookup(@PathVariable("provider") String id, @RequestHeader("Idempotency-Key") String key) {
             return provider(id).lookup(key).map(Answer::of).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+        }
+
+        // The provider's own books: finished charges by outcome, so a benchmark can count what was really charged
+        @GetMapping("/ledger")
+        Map<ChargeOutcome, Long> ledger(@PathVariable("provider") String id) {
+            Map<ChargeOutcome, Long> counts = new EnumMap<>(ChargeOutcome.class);
+            for (ChargeOutcome outcome : ChargeOutcome.values()) {
+                counts.put(outcome, provider(id).countInLedger(outcome));
+            }
+            return counts;
         }
 
         @PutMapping("/condition")
