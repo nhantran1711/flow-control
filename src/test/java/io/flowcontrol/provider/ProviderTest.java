@@ -1,8 +1,11 @@
 package io.flowcontrol.provider;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.limit.PacedQueue;
 import io.flowcontrol.limit.TokenBucket;
 import java.time.Duration;
@@ -100,12 +103,94 @@ class ProviderTest {
         assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(50), "refused without waiting");
     }
 
+    // Breaker: over the last 4 charges (at least 4), half failing opens it for 1 s on the fake clock, then 1 trial
+    private final CircuitBreaker breaker = new CircuitBreaker(4, 4, 0.5, Duration.ofSeconds(1), 1, now::get);
+    private final Provider guarded = real.guardedBy(breaker);
+
+    // Healthy charges pass straight through the breaker
+    @Test
+    void closedBreakerPassesChargesThrough() throws InterruptedException {
+        assertEquals(ChargeOutcome.APPROVED, guarded.charge("k1", 1_000, Duration.ofSeconds(1)).outcome());
+        assertEquals(1, real.charges);
+        assertEquals(CircuitBreaker.State.CLOSED, breaker.state());
+    }
+
+    // Enough failures open it; then charges are refused here as REJECTED and never sent
+    @Test
+    void failuresOpenTheBreakerAndChargesStopBeingSent() throws InterruptedException {
+        real.answer = ChargeOutcome.FAILED;
+        for (int i = 0; i < 4; i++) guarded.charge("f" + i, 1_000, Duration.ofSeconds(1));
+        assertEquals(CircuitBreaker.State.OPEN, breaker.state());
+
+        ChargeResult refused = guarded.charge("next", 1_000, Duration.ofSeconds(1));
+        assertEquals(ChargeOutcome.REJECTED, refused.outcome());
+        assertEquals(4, real.charges, "the refused charge was never sent");
+        assertTrue(guarded.stats().full(), "routers see it as full while open");
+    }
+
+    // A provider that stops answering is the worst kind of down: UNKNOWNs count as failures
+    @Test
+    void unknownsOpenTheBreaker() throws InterruptedException {
+        real.answer = ChargeOutcome.UNKNOWN;
+        for (int i = 0; i < 4; i++) guarded.charge("u" + i, 1_000, Duration.ofSeconds(1));
+
+        assertEquals(CircuitBreaker.State.OPEN, breaker.state());
+    }
+
+    // A busy provider isn't broken: REJECTED (and declines) never open the breaker
+    @Test
+    void capacityRefusalsAndDeclinesDontOpenIt() throws InterruptedException {
+        real.answer = ChargeOutcome.REJECTED;
+        for (int i = 0; i < 10; i++) guarded.charge("r" + i, 1_000, Duration.ofSeconds(1));
+        real.answer = ChargeOutcome.DECLINED;
+        for (int i = 0; i < 10; i++) guarded.charge("d" + i, 1_000, Duration.ofSeconds(1));
+
+        assertEquals(CircuitBreaker.State.CLOSED, breaker.state());
+    }
+
+    // A crash counts against the provider too
+    @Test
+    void crashesOpenTheBreaker() {
+        real.crash = true;
+        for (int i = 0; i < 4; i++) {
+            int n = i;
+            assertThrows(IllegalStateException.class, () -> guarded.charge("c" + n, 1_000, Duration.ofSeconds(1)));
+        }
+        assertEquals(CircuitBreaker.State.OPEN, breaker.state());
+    }
+
+    // After the cool-down a trial charge goes through; if it succeeds the breaker closes and charges flow again
+    @Test
+    void recoversThroughATrial() throws InterruptedException {
+        real.answer = ChargeOutcome.FAILED;
+        for (int i = 0; i < 4; i++) guarded.charge("f" + i, 1_000, Duration.ofSeconds(1));
+        real.answer = ChargeOutcome.APPROVED;
+        now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+
+        assertEquals(ChargeOutcome.APPROVED, guarded.charge("trial", 1_000, Duration.ofSeconds(1)).outcome());
+        assertEquals(CircuitBreaker.State.CLOSED, breaker.state());
+        assertFalse(guarded.stats().full());
+    }
+
+    // Lookups bypass the breaker: an UNKNOWN must stay resolvable even while the provider is cut off
+    @Test
+    void lookupsWorkWhileOpen() throws InterruptedException {
+        real.answer = ChargeOutcome.APPROVED;
+        guarded.charge("paid", 1_000, Duration.ofSeconds(1));
+        real.answer = ChargeOutcome.FAILED;
+        for (int i = 0; i < 4; i++) guarded.charge("f" + i, 1_000, Duration.ofSeconds(1));
+
+        assertEquals(ChargeOutcome.APPROVED, guarded.lookup("paid").orElseThrow().outcome());
+    }
+
     // A provider that approves everything at once, remembers keys, and counts charges
     private static final class CountingProvider implements Provider {
 
         private final Map<String, ChargeResult> seen = new ConcurrentHashMap<>();
         private int charges = 0;
         private Duration lastTimeout; // the timeout the wrapper passed on
+        private ChargeOutcome answer = ChargeOutcome.APPROVED; // what new charges get
+        private boolean crash = false;
 
         @Override
         public String getId() {
@@ -116,7 +201,11 @@ class ProviderTest {
         public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) {
             charges++;
             lastTimeout = timeout;
-            return seen.computeIfAbsent(idempotencyKey, k -> new ChargeResult(ChargeOutcome.APPROVED, "ref-" + k, Duration.ZERO));
+            if (crash) {
+                throw new IllegalStateException("provider crashed");
+            }
+            boolean recorded = answer == ChargeOutcome.APPROVED || answer == ChargeOutcome.DECLINED;
+            return seen.computeIfAbsent(idempotencyKey, k -> new ChargeResult(answer, recorded ? "ref-" + k : null, Duration.ZERO));
         }
 
         @Override
