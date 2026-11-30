@@ -1,6 +1,7 @@
 package io.flowcontrol;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
@@ -15,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
 
 public class Main {
 
@@ -38,8 +40,8 @@ public class Main {
 
 
     
-    // One charge's result, and which provider it was sent to
-    private record Routed(Provider provider, ChargeResult result) {}
+    // One charge's result, which provider it was sent to, and how urgent it was
+    private record Routed(Provider provider, Priority priority, ChargeResult result) {}
 
     // What happens to traffic over a provider's capacity
     private enum Shedding {
@@ -58,16 +60,16 @@ public class Main {
 
         // Bursty: 450 req/s on average (150/s per provider, under every capacity), but arriving in clumps every 200 ms
         for (Shedding mode : Shedding.values()) {
-            runLoad(450, Duration.ofMillis(200), Duration.ofSeconds(5), mode);
+            runLoad(450, Duration.ofMillis(200), Duration.ofSeconds(5), mode, 0);
         }
 
-        // Steady overload: 2,000 req/s against 1,000 req/s of capacity; a queue can't create capacity
-        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.REJECT);
-        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.QUEUE);
+        // Steady overload: 2,000 req/s against 1,000 req/s of capacity, half of it batch. Rejecting treats both alike; the queue lets checkouts go first
+        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.REJECT, 0.5);
+        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.QUEUE, 0.5);
     }
 
     // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
-    private static void runLoad(int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode) throws Exception {
+    private static void runLoad(int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode, double batchShare) throws Exception {
         List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
 
         // With limits, each provider sits behind a token bucket at its capacity; excess is refused, or waits while there's time
@@ -87,7 +89,7 @@ public class Main {
 
         // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
         try {
-            routed = sendLoad(router, ratePerSecond, burstEvery, duration);
+            routed = sendLoad(router, ratePerSecond, burstEvery, duration, batchShare);
         } finally {
             // Closing a provider waits for charges it was still doing after the caller gave up
             providers.forEach(SimulatedProvider::close);
