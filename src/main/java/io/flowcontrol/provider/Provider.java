@@ -20,16 +20,23 @@ public interface Provider extends AutoCloseable {
 
     // Wraps this provider so charges over the bucket's rate are refused here and never sent
     default Provider limitedBy(TokenBucket bucket) {
-        return new RateLimited(this, bucket);
+        return new RateLimited(this, new PacedQueue(bucket, 0), Duration.ZERO);
     }
 
-    // Limits this provider to a rate, allowing a burst of 100 ms worth of requests
+    // Limits this provider to a rate, allowing a burst of 100 ms worth of requests; excess is refused at once
     default Provider limitedTo(int perSecond) {
         return limitedBy(TokenBucket.perSecond(perSecond));
     }
 
-    /** A decorator: same interface, but checks the bucket first; a refused charge is REJECTED and charged nothing. */
-    record RateLimited(Provider delegate, TokenBucket bucket) implements Provider {
+    // Limits this provider to a rate, but lets excess wait in line while it can still finish (serviceTime) before the timeout
+    default Provider queuedTo(int perSecond, Duration timeout, Duration serviceTime) {
+        Duration slack = timeout.minus(serviceTime); // the longest a request can wait and still be worth sending
+        int maxQueued = slack.isPositive() ? (int) Math.round(perSecond * slack.toNanos() / 1e9) : 0; // more would expire anyway
+        return new RateLimited(this, new PacedQueue(TokenBucket.perSecond(perSecond), maxQueued), serviceTime);
+    }
+
+    /** A decorator: waits its turn in the queue first; a charge refused or expired there is REJECTED and charged nothing. */
+    record RateLimited(Provider delegate, PacedQueue queue, Duration serviceTime) implements Provider {
 
         @Override
         public String getId() {
