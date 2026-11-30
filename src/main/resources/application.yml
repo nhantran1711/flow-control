@@ -25,6 +25,8 @@ flowcontrol:
     first-check: 100ms
     max-interval: 2s     # the gap between lookups doubles up to this
     give-up-after: 60s   # then it's parked as a dead letter for a person to check (its key stays held)
+  controller:
+    adaptive-rates: false # AIMD rates: measured no better than the fixed 90% here (step 32), so it only observes
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
   providers:
     - id: provider-a
