@@ -33,6 +33,18 @@ public class SimulatedProvider implements Provider {
     private final double declineRate;
     private final CapacityGate gate;
 
+    /** How the provider is doing right now: answers take latencyFactor x as long, and failureRate of charges fail. */
+    public record Condition(double latencyFactor, double failureRate) {
+
+        public Condition {
+            if (!(latencyFactor > 0)) throw new IllegalArgumentException("latencyFactor must be positive");
+            if (!(failureRate >= 0 && failureRate <= 1)) throw new IllegalArgumentException("failureRate must be between 0 and 1");
+        }
+    }
+
+    // Changed at runtime to inject trouble; volatile, so every charge reads the latest condition
+    private volatile Condition condition;
+
     // The provider's own record of every request, by idempotency key; a repeated key joins the existing charge
     private final Map<String, Future<ChargeResult>> calls = new ConcurrentHashMap<>();
 
@@ -46,6 +58,7 @@ public class SimulatedProvider implements Provider {
         this.failureRate = failureRate;
         this.declineRate = declineRate;
         this.gate = gate;
+        this.condition = new Condition(1, failureRate);
     }
 
     // Creates a provider sized by Little's law: workers = capacity x latency, line = capacity x max queue wait
@@ -106,6 +119,20 @@ public class SimulatedProvider implements Provider {
         return Optional.of(call.resultNow());
     }
 
+    // Inject trouble: from now on answers take latencyFactor x as long and failureRate of charges fail (charges already running keep their old condition)
+    public void degrade(double latencyFactor, double failureRate) {
+        condition = new Condition(latencyFactor, failureRate);
+    }
+
+    // Back to normal: the latency and failure rate it was created with
+    public void recover() {
+        condition = new Condition(1, failureRate);
+    }
+
+    public Condition condition() {
+        return condition;
+    }
+
     // How many finished charges with this outcome are in the provider's own books
     public long countInLedger(ChargeOutcome outcome) {
         return calls.values().stream()
@@ -131,6 +158,7 @@ public class SimulatedProvider implements Provider {
 
         long start = System.nanoTime();
         ThreadLocalRandom random = ThreadLocalRandom.current();
+        Condition now = condition; // read once, so one charge sees one condition throughout
 
         // 1. Wait for a free worker, or get turned away
         if (!gate.enter()) {
@@ -139,20 +167,20 @@ public class SimulatedProvider implements Provider {
 
         try {
             // 2. Pretend to do the work
-            Thread.sleep(randomLatency(random));
+            Thread.sleep(Duration.ofNanos((long) (randomLatency(random).toNanos() * now.latencyFactor())));
 
             // 3. Roll the dice for what happened.
             Duration took = Duration.ofNanos(System.nanoTime() - start);
             double roll = random.nextDouble(); // uniform between 0.0 and 1.0
 
             // 4. Return the result
-            if (roll < failureRate) {
+            if (roll < now.failureRate()) {
                 return new ChargeResult(ChargeOutcome.FAILED, null, took);
             }
 
             // 5. If it didn't fail, it either declined or approved
             String reference = id + "_" + UUID.randomUUID();
-            ChargeOutcome outcome = roll < failureRate + declineRate ? ChargeOutcome.DECLINED : ChargeOutcome.APPROVED;
+            ChargeOutcome outcome = roll < now.failureRate() + declineRate ? ChargeOutcome.DECLINED : ChargeOutcome.APPROVED;
             return new ChargeResult(outcome, reference, took);
         } finally {
             // Always give the worker back, even if the sleep was interrupted
