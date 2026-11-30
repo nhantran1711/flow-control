@@ -113,6 +113,17 @@ public class PacedQueue {
         }
     }
 
+    // True if a request arriving now would be refused at once: the line is full and it can't go straight through
+    public boolean full() {
+        lock.lock();
+        try {
+            boolean straightThrough = line.isEmpty() && bucket.timeUntilNextToken().isZero();
+            return !straightThrough && line.size() >= maxQueued;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     // How many requests are waiting right now
     public int queued() {
         lock.lock();
