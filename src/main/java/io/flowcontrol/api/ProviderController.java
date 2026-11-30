@@ -13,7 +13,7 @@ import org.springframework.web.bind.annotation.RestController;
 public class ProviderController {
 
     /** One provider's numbers; latency and error rate are moving averages over roughly the last 20 charges. */
-    public record ProviderHealth(String id, int inFlight, long latencyMs, double errorRate, long charges) {}
+    public record ProviderHealth(String id, int inFlight, int queued, boolean full, long latencyMs, double errorRate, long charges) {}
 
     private final Providers providers;
 
@@ -28,6 +28,6 @@ public class ProviderController {
 
     private static ProviderHealth toHealth(Provider provider) {
         Provider.Stats stats = provider.stats();
-        return new ProviderHealth(provider.getId(), stats.inFlight(), stats.latency().toMillis(), stats.errorRate(), stats.samples());
+        return new ProviderHealth(provider.getId(), stats.inFlight(), stats.queued(), stats.full(), stats.latency().toMillis(), stats.errorRate(), stats.samples());
     }
 }

@@ -61,7 +61,7 @@ public class MeasuredProvider implements Provider {
     public Stats stats() {
         double latency = Double.longBitsToDouble(latencyNanos.get());
         double errors = Double.longBitsToDouble(errorRate.get());
-        return new Stats(inFlight.get(),
+        return new Stats(inFlight.get(), 0, false,
                 Double.isNaN(latency) ? Duration.ZERO : Duration.ofNanos((long) latency),
                 Double.isNaN(errors) ? 0 : errors,
                 samples.get());
