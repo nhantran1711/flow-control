@@ -180,6 +180,11 @@ public class ChargeService {
         if (attempt == null) {
             return Optional.empty();
         }
+
+        // 3. If the provider still doesn't know, return UNKNOWN; if it finished, return its result; if it never arrived, return empty
+        if (attempt.result() == null) {
+            return Optional.of(toCharge(attempt.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)), true));
+        }
         return Optional.of(toCharge(isUnresolved(attempt) ? resolve(id, attempt) : attempt, true));
     }
 
