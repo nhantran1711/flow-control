@@ -3,6 +3,7 @@ package io.flowcontrol.provider;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.flowcontrol.limit.PacedQueue;
 import io.flowcontrol.limit.TokenBucket;
 import java.time.Duration;
 import java.util.Map;
@@ -104,6 +105,7 @@ class ProviderTest {
 
         private final Map<String, ChargeResult> seen = new ConcurrentHashMap<>();
         private int charges = 0;
+        private Duration lastTimeout; // the timeout the wrapper passed on
 
         @Override
         public String getId() {
@@ -113,6 +115,7 @@ class ProviderTest {
         @Override
         public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) {
             charges++;
+            lastTimeout = timeout;
             return seen.computeIfAbsent(idempotencyKey, k -> new ChargeResult(ChargeOutcome.APPROVED, "ref-" + k, Duration.ZERO));
         }
 
