@@ -73,7 +73,12 @@ public interface Provider extends AutoCloseable {
 
     // The breaker used for real providers: over the last 20 charges (at least 10), half failing opens it for 500 ms, then 3 trials
     default Provider guarded() {
-        return guardedBy(new CircuitBreaker(20, 10, 0.5, Duration.ofMillis(500), 3));
+        return guarded(null);
+    }
+
+    // The same, as one of a group of providers whose breakers never all open at once
+    default Provider guarded(CircuitBreaker.Group group) {
+        return guardedBy(new CircuitBreaker(20, 10, 0.5, Duration.ofMillis(500), 3, System::nanoTime, group));
     }
 
     /** A decorator: waits its turn in the queue first; a charge refused or expired there is REJECTED and charged nothing. */
