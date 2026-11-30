@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.function.Consumer;
 import org.springframework.scheduling.annotation.Scheduled;
 
 /** The control loop: every tick it observes each provider and (from step 32 on) decides and adjusts; every decision is logged. */
@@ -17,12 +18,12 @@ public class Controller {
     public record Controlled(Provider provider, Duration normalLatency, int capacityPerSecond) {}
 
     /** What one tick saw of one provider: throughput since the last tick, latency as a multiple of normal, errors, and load. */
-    public record ProviderView(String id, double perSecond, double latencyRatio, double errorRate, int inFlight, int queued, boolean full, double rate) {}
+    public record ProviderView(String id, double perSecond, double latencyRatio, double errorRate, int inFlight, int queued, boolean full, double rate, boolean troubled) {}
 
     /** One tick's view of every provider. */
-    public record Snapshot(long tick, List<ProviderView> providers) {
+    public record Snapshot(long tick, List<ProviderView> providers, boolean systemic) {
 
-        public static final Snapshot NONE = new Snapshot(0, List.of());
+        public static final Snapshot NONE = new Snapshot(0, List.of(), false);
     }
 
     /** One thing the controller changed, and why, so its behaviour can always be explained. */
@@ -38,11 +39,22 @@ public class Controller {
     static final double CONGESTED_SHARE = 0.05; // so does more than 5% of this tick's charges timing out or refused
     static final int COOL_DOWN_TICKS = 3;
 
+    // Local or systemic: a provider is troubled when latency > 1.5x normal or errors > 25%; when troubled providers hold half
+    // the capacity or more for 2 ticks, it's systemic; it ends only when they're under a quarter for 3 ticks (hysteresis)
+    static final double TROUBLED_ERRORS = 0.25;
+    static final double ENTER_SHARE = 0.5;
+    static final double LEAVE_SHARE = 0.25;
+    static final int ENTER_TICKS = 2;
+    static final int LEAVE_TICKS = 3;
+
     private final List<Controlled> controlled;
     private final long[] lastSamples;
     private final long[] lastCongestion;
     private final long[] lastCutTick;
     private final boolean adaptiveRates;
+    private final List<Consumer<Boolean>> onSystemic; // what to switch when systemic mode starts (true) or ends (false)
+    private boolean systemic = false;
+    private int streak = 0; // ticks in a row that point to switching mode
     private long lastTickAt = Long.MIN_VALUE;
     private long ticks = 0;
     private Snapshot latest = Snapshot.NONE;
@@ -50,7 +62,13 @@ public class Controller {
 
     // With adaptiveRates false it only observes: rates stay as configured
     public Controller(List<Controlled> controlled, boolean adaptiveRates) {
+        this(controlled, adaptiveRates, List.of());
+    }
+
+    // onSystemic: called with true when systemic trouble starts and false when it ends, e.g. to pause retries and hold breakers
+    public Controller(List<Controlled> controlled, boolean adaptiveRates, List<Consumer<Boolean>> onSystemic) {
         this.adaptiveRates = adaptiveRates;
+        this.onSystemic = List.copyOf(onSystemic);
 
         this.controlled = List.copyOf(controlled);
         this.lastSamples = new long[controlled.size()];
@@ -78,7 +96,9 @@ public class Controller {
 
         // 2. Record the tick and its observations, so the controller can explain its behaviour later
         lastTickAt = now;
-        latest = new Snapshot(++ticks, List.copyOf(views));
+        ++ticks;
+        classify(views);
+        latest = new Snapshot(ticks, List.copyOf(views), systemic);
         
         return latest;
     }
@@ -121,7 +141,32 @@ public class Controller {
         double rate = c.provider().rateLimit()
                 .map(bucket -> adaptiveRates ? adjust(i, bucket, ratio, newSamples, newCongestion) : bucket.ratePerSecond())
                 .orElse(0.0);
-        return new ProviderView(c.provider().getId(), perSecond, ratio, stats.errorRate(), stats.inFlight(), stats.queued(), stats.full(), rate);
+        boolean troubled = ratio > SLOW || stats.errorRate() > TROUBLED_ERRORS;
+        return new ProviderView(c.provider().getId(), perSecond, ratio, stats.errorRate(), stats.inFlight(), stats.queued(), stats.full(), rate, troubled);
+    }
+
+    // One provider in trouble is local (route around it, break it); half the capacity or more is systemic (stop making it worse)
+    private void classify(List<ProviderView> views) {
+        double total = 0, troubled = 0;
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < views.size(); i++) {
+            total += controlled.get(i).capacityPerSecond();
+            if (views.get(i).troubled()) {
+                troubled += controlled.get(i).capacityPerSecond();
+                names.add(views.get(i).id());
+            }
+        }
+        double share = total > 0 ? troubled / total : 0;
+
+        boolean pointsToSwitch = systemic ? share < LEAVE_SHARE : share >= ENTER_SHARE;
+        streak = pointsToSwitch ? streak + 1 : 0;
+        if (streak >= (systemic ? LEAVE_TICKS : ENTER_TICKS)) {
+            systemic = !systemic;
+            streak = 0;
+            onSystemic.forEach(action -> action.accept(systemic));
+            String reason = String.format("troubled: %.0f%% of capacity %s", share * 100, names);
+            log(new Decision(ticks, "all", systemic ? "systemic mode on: retries paused, breakers held" : "systemic mode off", reason));
+        }
     }
 
     // The AIMD rule for one provider's rate this tick; returns the rate it leaves
