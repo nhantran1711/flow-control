@@ -693,6 +693,6 @@ class ChargeServiceTest {
 
     private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond, boolean spillover, Retry retry) {
         return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover, retry, Reconcile.DEFAULT, FlowControlConfig.ControllerSettings.OFF,
-                List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0, 0)));
+                List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0, 0)), null);
     }
 }
