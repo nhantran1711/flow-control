@@ -1,6 +1,7 @@
 package io.flowcontrol;
 
 import io.flowcontrol.control.Controller;
+import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
@@ -145,7 +146,7 @@ public class FlowControlConfig {
     }
 
     /** All providers as one bean; Spring calls close() on shutdown, which waits for their leftover work. */
-    public record Providers(List<Provider> all) implements AutoCloseable {
+    public record Providers(List<Provider> all, CircuitBreaker.Group breakers) implements AutoCloseable {
 
         @Override
         public void close() {
@@ -167,7 +168,7 @@ public class FlowControlConfig {
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
         }
 
-        return new Providers(List.copyOf(all));
+        return new Providers(List.copyOf(all), breakers);
     }
 
     // The router named in flowcontrol.routing, weighted to suit it (settings and providers are in the same order)
@@ -188,7 +189,7 @@ public class FlowControlConfig {
 
     // The control loop over every provider, each judged against its configured mean latency (settings and providers in the same order)
     @Bean
-    Controller controller(Providers providers, Settings settings) {
+    Controller controller(Providers providers, Settings settings, ChargeService chargeService) {
         List<Controller.Controlled> controlled = new ArrayList<>();
 
         // Build the controlled list in the same order as the settings, so the user can see which provider is which latency
@@ -196,6 +197,8 @@ public class FlowControlConfig {
             controlled.add(new Controller.Controlled(providers.all().get(i), settings.providers().get(i).meanLatency(), settings.providers().get(i).capacityPerSecond()));
         }
         
-        return new Controller(controlled, settings.controller().adaptiveRates());
+        // In systemic trouble: hold the breakers (nobody is cut off) and pause retries (they'd spend capacity everyone is short of)
+        return new Controller(controlled, settings.controller().adaptiveRates(),
+                List.of(providers.breakers()::hold, chargeService::pauseRetries));
     }
 }
