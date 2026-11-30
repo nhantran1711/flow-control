@@ -113,6 +113,20 @@ class TokenBucketTest {
         assertEquals(Duration.ZERO, bucket.timeUntilNextToken());
     }
 
+    // A new rate applies from now on, and tokens already earned are kept
+    @Test
+    void rateCanBeChangedWhileRunning() {
+        TokenBucket bucket = new TokenBucket(10, 1, now::get); // a token every 100 ms
+        bucket.tryAcquire();
+        advance(50);                                            // half a token earned at the old rate
+
+        bucket.setRate(100);                                    // now a token every 10 ms
+        advance(5);                                             // + another half
+        assertTrue(bucket.tryAcquire());
+        assertEquals(100, bucket.ratePerSecond(), 1e-9);
+        assertThrows(IllegalArgumentException.class, () -> bucket.setRate(0));
+    }
+
     // A rate of zero or less, or a burst below one, would refuse everything forever, so it's a config error
     @Test
     void rejectsImpossibleSettings() {

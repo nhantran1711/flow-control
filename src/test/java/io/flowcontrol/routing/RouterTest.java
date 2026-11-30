@@ -401,7 +401,7 @@ class RouterTest {
 
         Loaded(String id, int inFlight, int queued, boolean full, long latencyMs, double errorRate) {
             this.id = id;
-            this.stats = new Stats(inFlight, queued, full, Duration.ofMillis(latencyMs), errorRate, 100);
+            this.stats = new Stats(inFlight, queued, full, Duration.ofMillis(latencyMs), errorRate, 100, 0);
         }
 
         @Override public String getId() { return id; }
