@@ -1,0 +1,22 @@
+# docker compose up --build: the provider simulator and one FlowControl instance that calls it over HTTP
+services:
+  simulator:
+    build: .
+    image: flowcontrol:dev
+    # Same jar, other main class: PropertiesLauncher starts whatever loader.main names
+    command: ["-Dloader.main=io.flowcontrol.provider.SimulatorServer", "-cp", "app.jar", "org.springframework.boot.loader.launch.PropertiesLauncher"]
+    ports: ["9090:9090"]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9090/actuator/health"]
+      interval: 2s
+      retries: 30
+
+  flowcontrol:
+    build: .
+    image: flowcontrol:dev
+    environment:
+      FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
+    ports: ["8080:8080"]
+    depends_on:
+      simulator:
+        condition: service_healthy # don't start sending charges before the providers answer
