@@ -19,8 +19,8 @@ public interface Router {
     /** Picks the provider for the next charge. */
     Provider pick();
 
-    /** A provider, its share of the traffic (e.g. its capacity per second), and what it charges per payment. */
-    record Weighted(Provider provider, int weight, double feePercent) {
+    /** A provider, its share of the traffic (e.g. its capacity per second), what it charges per payment, and its normal latency when healthy. */
+    record Weighted(Provider provider, int weight, double feePercent, Duration normalLatency) {
 
         public Weighted {
             if (weight < 1) {
@@ -31,9 +31,9 @@ public interface Router {
             }
         }
 
-        // For routers that don't care about cost
+        // For routers that don't care about cost or latency
         public Weighted(Provider provider, int weight) {
-            this(provider, weight, 0);
+            this(provider, weight, 0, Duration.ZERO);
         }
     }
 
@@ -190,10 +190,11 @@ public interface Router {
         };
     }
 
-    // Lower is better: latency as a share of the caller's timeout, error rate, fee relative to the dearest, and how full it is
+    // Lower is better: latency above its normal as a share of the timeout, error rate, fee relative to the dearest, and how full it is
     static double score(Weighted candidate, ScoreWeights weights, Duration timeout, double maxFee) {
         Provider.Stats stats = candidate.provider().stats();
-        double latency = (double) stats.latency().toNanos() / timeout.toNanos(); // 0 until measured, so a new provider gets tried
+        // Only slowness beyond its own normal counts: a healthy provider that's naturally slower meets its own standard (0 until measured)
+        double latency = Math.max(0, stats.latency().toNanos() - candidate.normalLatency().toNanos()) / (double) timeout.toNanos();
         double cost = maxFee > 0 ? candidate.feePercent() / maxFee : 0;
         return weights.latency() * latency
                 + weights.errors() * stats.errorRate()
