@@ -17,7 +17,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
 
+/** The week 2 benchmark: each traffic pattern against each way of handling overload, repeated to show how noisy the numbers are. */
 public class Main {
 
     // How long the caller waits for a provider's answer before giving up
@@ -35,17 +38,17 @@ public class Main {
             new ProviderSpec("provider-b", 300, Duration.ofMillis(120), 0.005),  // 99.5% reliable
             new ProviderSpec("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
 
+    // Every run lasts this long, half of each run's charges are batch, and each scenario is repeated this many times
+    private static final Duration RUN = Duration.ofSeconds(3);
+    private static final double BATCH_SHARE = 0.5;
+    private static final int REPEATS = 3;
 
-
-
-
-    
     // One charge's result, which provider it was sent to, and how urgent it was
     private record Routed(Provider provider, Priority priority, ChargeResult result) {}
 
-    // What happens to traffic over a provider's capacity
+    // What happens to traffic over a provider's capacity: week 1, step 11, step 11 with week 2's 90% headroom (to tell the two effects apart), week 2
     private enum Shedding {
-        NONE("no limits"), REJECT("limit, reject excess"), QUEUE("limit, queue excess");
+        NONE("week 1: no limits"), REJECT("step 11: reject at 100%"), REJECT_90("reject at 90%"), QUEUE("week 2: queue + priority");
 
         private final String label;
 
@@ -54,22 +57,40 @@ public class Main {
         }
     }
 
+    // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
+    private record Load(String name, LongUnaryOperator arrivedBy) {}
 
+    // The providers can handle 1,000 req/s together
+    private static final List<Load> LOADS = List.of(
+            new Load("steady 900/s (fits on average)", e -> e * 900 / 1_000_000_000L),
+            new Load("steady 2,000/s (2x overload)", e -> e * 2_000 / 1_000_000_000L),
+            new Load("bursts: 450/s arriving in clumps every 200 ms", e -> (e / 200_000_000L + 1) * 90),
+            new Load("spike: 600/s, then 3,000/s for 1 s, then 600/s", Main::spikeArrivals));
+
+    // What one run measured
+    private record Metrics(double rejected, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected) {}
 
     public static void main(String[] args) throws Exception {
+        System.out.printf("Round robin, timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
+                TIMEOUT.toMillis(), RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
 
-        // Bursty: 450 req/s on average (150/s per provider, under every capacity), but arriving in clumps every 200 ms
-        for (Shedding mode : Shedding.values()) {
-            runLoad(450, Duration.ofMillis(200), Duration.ofSeconds(5), mode, 0);
+        for (Load load : LOADS) {
+            Map<Shedding, List<Metrics>> results = new EnumMap<>(Shedding.class);
+
+            // Modes take turns within each repeat, so a slow moment on this machine doesn't all land on one mode
+            for (int run = 0; run < REPEATS; run++) {
+                for (Shedding mode : Shedding.values()) {
+                    results.computeIfAbsent(mode, m -> new ArrayList<>()).add(runLoad(load, mode));
+                    System.err.print(".");
+                }
+            }
+            System.err.println();
+            printSummary(load, results);
         }
-
-        // Steady overload: 2,000 req/s against 1,000 req/s of capacity, half of it batch. Rejecting treats both alike; the queue lets checkouts go first
-        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.REJECT, 0.5);
-        runLoad(2_000, Duration.ZERO, Duration.ofSeconds(5), Shedding.QUEUE, 0.5);
     }
 
-    // Run a load test through a round-robin router against fresh providers, so their ledgers only hold this run
-    private static void runLoad(int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode, double batchShare) throws Exception {
+    // Run one load through a round-robin router against fresh providers, so their ledgers only hold this run
+    private static Metrics runLoad(Load load, Shedding mode) throws Exception {
         List<SimulatedProvider> providers = SPECS.stream().map(Main::newProvider).toList();
 
         // With limits, each provider sits behind a token bucket at its capacity; excess is refused, or waits while there's time
@@ -80,6 +101,7 @@ public class Main {
             routes.add(switch (mode) {
                 case NONE -> provider;
                 case REJECT -> provider.limitedTo(spec.capacityPerSecond());
+                case REJECT_90 -> provider.limitedTo(spec.queueRatePerSecond());
                 case QUEUE -> provider.queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime());
             });
         }
@@ -89,14 +111,12 @@ public class Main {
 
         // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
         try {
-            routed = sendLoad(router, ratePerSecond, burstEvery, duration, batchShare);
+            routed = sendLoad(router, load);
         } finally {
-            // Closing a provider waits for charges it was still doing after the caller gave up
             providers.forEach(SimulatedProvider::close);
         }
 
-        // Print a report comparing what the caller saw with what the providers actually did, including charges that were approved but the caller never heard about
-        printReport(providers, ratePerSecond, burstEvery, duration, mode, routed);
+        return measure(providers, routed);
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
@@ -104,32 +124,21 @@ public class Main {
         return SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), DECLINE_RATE, MAX_QUEUE_WAIT);
     }
 
-    // Send charges at the given rate for the given duration, letting the router pick each one's provider; bursty if burstEvery > 0
-    private static List<Routed> sendLoad(Router router, int ratePerSecond, Duration burstEvery, Duration duration, double batchShare) throws Exception {
-
-        // How many charges to send in total
-        long totalCharges = ratePerSecond * duration.toSeconds();
+    // Send charges on the load's schedule for one run, letting the router pick each one's provider
+    private static List<Routed> sendLoad(Router router, Load load) throws Exception {
         List<Future<Routed>> futures = new ArrayList<>();
 
         // Use a virtual thread executor so that we can have many threads without using many OS threads
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             long start = System.nanoTime();
 
-            while (futures.size() < totalCharges) {
-                // How many charges should have started by now, if they arrived exactly on schedule
-                long elapsedNanos = System.nanoTime() - start;
-                long due = Math.min(totalCharges, elapsedNanos * ratePerSecond / 1_000_000_000L);
-
-                // Bursty: a whole burst's worth is due at the start of each burst period, instead of spread evenly
-                if (burstEvery.isPositive()) {
-                    long bursts = elapsedNanos / burstEvery.toNanos() + 1;
-                    due = Math.min(totalCharges, bursts * ratePerSecond * burstEvery.toNanos() / 1_000_000_000L);
-                }
+            for (long elapsed = 0; elapsed < RUN.toNanos(); elapsed = System.nanoTime() - start) {
 
                 // Catch up to the schedule, then check again in about a millisecond
+                long due = load.arrivedBy().applyAsLong(elapsed);
                 while (futures.size() < due) {
                     Provider provider = router.pick();
-                    Priority priority = ThreadLocalRandom.current().nextDouble() < batchShare ? Priority.BATCH : Priority.INTERACTIVE;
+                    Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
                     futures.add(executor.submit(
                             () -> new Routed(provider, priority, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT, priority)))); // a new payment, $10.00
                 }
@@ -137,86 +146,87 @@ public class Main {
             }
         } // closing the executor waits for every caller to get an answer or give up
 
-        // Collect the results in the order the charges were sent
         List<Routed> routed = new ArrayList<>(futures.size());
         for (Future<Routed> future : futures) {
             routed.add(future.get());
         }
-
         return routed;
     }
 
-    // Prints one row per provider plus a total, comparing what the caller saw with what was actually charged
-    private static void printReport(List<SimulatedProvider> providers, int ratePerSecond, Duration burstEvery, Duration duration, Shedding mode, List<Routed> routed) {
-        String shape = burstEvery.isPositive() ? "in bursts every " + burstEvery.toMillis() + " ms" : "steady";
-        System.out.printf("Load of %,d req/s %s for %d s, round robin, timeout %d ms, %s: %,d charges%n",
-                ratePerSecond, shape, duration.toSeconds(), TIMEOUT.toMillis(), mode.label, routed.size());
-        System.out.printf("  %-11s %7s %9s %8s %7s %7s  %s%n",
-                "provider", "sent", "rejected", "unknown", "P50", "P99", "charged without caller knowing");
-
-        long ledgerApprovedTotal = 0;
-
-        // Print one row per provider, then a total row
-        for (SimulatedProvider provider : providers) {
-            List<ChargeResult> results = routed.stream()
-                    .filter(r -> r.provider().getId().equals(provider.getId())) // by id, since the route may be a wrapper
-                    .map(Routed::result)
-                    .toList();
-
-            // How many charges the provider recorded as approved, even if the caller never got an answer
-            long ledgerApproved = provider.countInLedger(ChargeOutcome.APPROVED);
-            ledgerApprovedTotal += ledgerApproved;
-
-            // Print the row for this provider, including how many charges were approved but the caller never heard about
-            printRow(provider.getId(), results, ledgerApproved);
-        }
-
-        printRow("total", routed.stream().map(Routed::result).toList(), ledgerApprovedTotal);
-
-        // With mixed traffic, also split by priority; the provider's books don't record priority, so no hidden count here
-        if (routed.stream().anyMatch(r -> r.priority() == Priority.BATCH)) {
-            for (Priority priority : Priority.values()) {
-                printRow(priority.name().toLowerCase(), routed.stream().filter(r -> r.priority() == priority).map(Routed::result).toList(), -1);
-            }
-        }
+    // 600/s for the first second, 3,000/s for the next, then 600/s again
+    private static long spikeArrivals(long elapsedNanos) {
+        double s = elapsedNanos / 1e9;
+        double arrived = s < 1 ? 600 * s : s < 2 ? 600 + 3_000 * (s - 1) : 3_600 + 600 * (s - 2);
+        return (long) arrived;
     }
 
-    // One row of the report: share rejected or unknown, answered latency, and approvals the caller never heard about
-    private static void printRow(String name, List<ChargeResult> results, long ledgerApproved) {
+    // Compares what the caller saw with what the providers' books say actually happened
+    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
-        for (ChargeResult result : results) {
-            counts.merge(result.outcome(), 1, Integer::sum);
+        for (Routed r : routed) {
+            ChargeOutcome outcome = r.result().outcome();
+            counts.merge(outcome, 1, Integer::sum);
 
-            // Only count the latencies of charges that were answered in time. Rejected and UNKNOWN charges are not included.
-            if (result.outcome() != ChargeOutcome.REJECTED && result.outcome() != ChargeOutcome.UNKNOWN) {
-                answered.add(result.latency());
+            // Only charges answered in time have a meaningful latency; rejected and UNKNOWN ones don't
+            if (outcome != ChargeOutcome.REJECTED && outcome != ChargeOutcome.UNKNOWN) {
+                answered.add(r.result().latency());
             }
         }
-
-        // Percentiles need the latencies in order
         answered.sort(null);
 
-        int total = results.size();
-        String hidden = ledgerApproved < 0 ? "-" : String.format("%,d", ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0));
-        System.out.printf("  %-11s %,7d %8.1f%% %7.1f%% %7s %7s  %s%n",
-                name, total,
+        // Approvals in the providers' books that the caller never heard about
+        long ledgerApproved = providers.stream().mapToLong(p -> p.countInLedger(ChargeOutcome.APPROVED)).sum();
+        long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
+
+        int total = routed.size();
+        return new Metrics(
                 percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
-                percentile(answered, 0.50), percentile(answered, 0.99),
-                hidden);
+                hidden,
+                percentileMillis(answered, 0.99),
+                rejectedPercent(routed, Priority.INTERACTIVE),
+                rejectedPercent(routed, Priority.BATCH));
+    }
+
+    // Share of this priority's charges that were rejected
+    private static double rejectedPercent(List<Routed> routed, Priority priority) {
+        List<Routed> mine = routed.stream().filter(r -> r.priority() == priority).toList();
+        long rejected = mine.stream().filter(r -> r.result().outcome() == ChargeOutcome.REJECTED).count();
+        return percent(rejected, mine.size());
+    }
+
+    // One table per load: a row per mode, each cell the median and the range over the repeats
+    private static void printSummary(Load load, Map<Shedding, List<Metrics>> results) {
+        System.out.printf("%n== %s%n", load.name());
+        System.out.printf("  %-25s %-20s %-18s %-20s %-16s %-20s %s%n",
+                "", "rejected", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected");
+
+        for (Shedding mode : Shedding.values()) {
+            List<Metrics> runs = results.get(mode);
+            System.out.printf("  %-25s %-20s %-18s %-20s %-16s %-20s %s%n", mode.label,
+                    spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
+                    spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
+                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"));
+        }
+    }
+
+    // "median (min-max)" of one metric over the repeats
+    private static String spread(List<Metrics> runs, Function<Metrics, Double> metric, String format) {
+        List<Double> values = runs.stream().map(metric).sorted().toList();
+        String median = String.format(format, values.get(values.size() / 2));
+        return median + " (" + String.format(format, values.getFirst()) + "-" + String.format(format, values.getLast()) + ")";
     }
 
     private static double percent(long part, long whole) {
         return whole == 0 ? 0 : 100.0 * part / whole;
     }
 
-    // Nearest-rank percentile of sorted latencies, as text such as "75 ms", or "-" if there are none
-    private static String percentile(List<Duration> sorted, double p) {
-        if (sorted.isEmpty()) return "-";
+    // Nearest-rank percentile of sorted latencies in milliseconds, or 0 if there are none
+    private static double percentileMillis(List<Duration> sorted, double p) {
+        if (sorted.isEmpty()) return 0;
         int rank = (int) Math.ceil(p * sorted.size()); // 1-based position in the sorted list
-
-        return sorted.get(Math.max(rank, 1) - 1).toMillis() + " ms";
+        return sorted.get(Math.max(rank, 1) - 1).toMillis();
     }
 }
