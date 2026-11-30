@@ -2,6 +2,7 @@ package io.flowcontrol.engine;
 
 import io.flowcontrol.FlowControlConfig;
 import io.flowcontrol.limit.KeyedLimiter;
+import io.flowcontrol.limit.Priority;
 import io.flowcontrol.limit.TokenBucket;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
@@ -84,7 +85,12 @@ public class ChargeService {
         this.merchantLimits = new KeyedLimiter(() -> TokenBucket.perSecond(settings.merchantLimitPerSecond()), MAX_TRACKED_MERCHANTS);
     }
 
+    // A charge with no priority given is treated as a customer waiting at checkout
     public Charge charge(String merchant, String key, long amountCents) throws InterruptedException {
+        return charge(merchant, key, amountCents, Priority.INTERACTIVE);
+    }
+
+    public Charge charge(String merchant, String key, long amountCents, Priority priority) throws InterruptedException {
         ChargeKey id = new ChargeKey(merchant, key);
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
@@ -94,7 +100,7 @@ public class ChargeService {
         // 2. Claim the key atomically: only one request per key ever gets past this line
         Attempt existing = attempts.putIfAbsent(id, sent);
         if (existing != null) {
-            return retry(id, existing, amountCents);
+            return retry(id, existing, amountCents, priority);
         }
 
         // 3. Check the rate limits: if either is full, free the key and return THROTTLED
@@ -106,7 +112,7 @@ public class ChargeService {
         // 4. We own the key: charge
         ChargeResult result;
         try {
-            result = provider.charge(id.forProvider(), amountCents, timeout);
+            result = provider.charge(id.forProvider(), amountCents, timeout, priority);
         } catch (InterruptedException | RuntimeException e) {
             // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
             attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
@@ -149,7 +155,7 @@ public class ChargeService {
     }
 
     // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
-    private Charge retry(ChargeKey id, Attempt existing, long amountCents) throws InterruptedException {
+    private Charge retry(ChargeKey id, Attempt existing, long amountCents, Priority priority) throws InterruptedException {
 
         // The first request was for a different amount, so this one can't be the same payment
         if (existing.amountCents() != amountCents) {
@@ -168,7 +174,7 @@ public class ChargeService {
 
         // The provider confirms nothing was charged, and resolve() freed the key, so this retry can charge for real
         if (known.result().outcome().nothingCharged()) {
-            return charge(id.merchant(), id.key(), amountCents);
+            return charge(id.merchant(), id.key(), amountCents, priority);
         }
 
         return toCharge(known, true);
