@@ -1,6 +1,7 @@
 package io.flowcontrol;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
 import io.flowcontrol.routing.Router;
@@ -32,6 +33,34 @@ class FlowControlConfigTest {
     @Test
     void noSlackMeansNoWaitingSlots() {
         assertEquals(36, a.slots(Duration.ofMillis(160))); // timeout = service time
+    }
+
+    private final FlowControlConfig.Retry retry = new FlowControlConfig.Retry(2, Duration.ofMillis(10), Duration.ofMillis(50));
+
+    // Backoff doubles each retry: the cap is 10, 20, 40 ms, then stays at the 50 ms maximum
+    @Test
+    void backoffDoublesUpToTheMaximum() {
+        assertEquals(Duration.ofMillis(10), retry.delay(0, 1.0));
+        assertEquals(Duration.ofMillis(20), retry.delay(1, 1.0));
+        assertEquals(Duration.ofMillis(40), retry.delay(2, 1.0));
+        assertEquals(Duration.ofMillis(50), retry.delay(3, 1.0));
+        assertEquals(Duration.ofMillis(50), retry.delay(40, 1.0), "no overflow however many retries");
+    }
+
+    // Jitter: the wait is somewhere between half the cap and the cap, so retries don't all land at once
+    @Test
+    void jitterSpreadsTheWaitBetweenHalfAndFull() {
+        assertEquals(Duration.ofMillis(10), retry.delay(1, 0.0));
+        assertEquals(Duration.ofMillis(15), retry.delay(1, 0.5));
+        assertEquals(Duration.ofMillis(20), retry.delay(1, 1.0));
+    }
+
+    // Settings that make no sense are refused
+    @Test
+    void rejectsImpossibleRetrySettings() {
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(-1, Duration.ofMillis(10), Duration.ofMillis(50)));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ZERO, Duration.ofMillis(50)));
+        assertThrows(IllegalArgumentException.class, () -> new FlowControlConfig.Retry(1, Duration.ofMillis(60), Duration.ofMillis(50)));
     }
 
     // Load-aware routers are weighted by slots, the rest by rate
