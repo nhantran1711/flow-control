@@ -5,14 +5,19 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /** A decorator that measures every charge it passes on: requests in flight, and moving averages of latency and errors. */
 public class MeasuredProvider implements Provider {
 
     // Weight of each new sample in the moving averages: about the last 1 / 0.05 = 20 charges count
     static final double SMOOTHING = 0.05;
+    // Old evidence fades with time too: a sample after a gap t weighs at least 1 - e^(-t / MEMORY), so few samples still move the average (step 43)
+    static final Duration MEMORY = Duration.ofSeconds(1);
 
     private final Provider delegate;
+    private final LongSupplier clock;
+    private final AtomicLong lastSample;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicLong samples = new AtomicLong();
     private final AtomicLong congestion = new AtomicLong(); // charges that timed out or the provider refused: signs of overload
@@ -22,7 +27,13 @@ public class MeasuredProvider implements Provider {
     private final AtomicLong errorRate = new AtomicLong(Double.doubleToLongBits(Double.NaN));
 
     public MeasuredProvider(Provider delegate) {
+        this(delegate, System::nanoTime);
+    }
+
+    MeasuredProvider(Provider delegate, LongSupplier clock) {
         this.delegate = delegate;
+        this.clock = clock;
+        this.lastSample = new AtomicLong(clock.getAsLong());
     }
 
     @Override
@@ -83,18 +94,24 @@ public class MeasuredProvider implements Provider {
     }
 
     private void record(Duration latency, boolean error) {
+        long now = clock.getAsLong();
+        double weight = Math.max(SMOOTHING, 1 - Math.exp(-(now - lastSample.getAndSet(now)) / (double) MEMORY.toNanos()));
+        
+        // Update the moving averages with the new sample, weighted by how long it's been since the last sample. If the provider is idle, the averages will fade towards NaN (no evidence) over time
         if (latency != null) {
-            addSample(latencyNanos, latency.toNanos());
+            addSample(latencyNanos, latency.toNanos(), weight);
         }
-        addSample(errorRate, error ? 1 : 0);
+
+        addSample(errorRate, error ? 1 : 0, weight);
         samples.incrementAndGet();
     }
 
-    // EWMA: average += SMOOTHING x (sample - average); the first sample starts the average. Retried until no other thread got in between
-    private static void addSample(AtomicLong average, double sample) {
+    // EWMA: average += weight x (sample - average); the first sample starts the average. Retried until no other thread got in between
+    private static void addSample(AtomicLong average, double sample, double weight) {
         average.updateAndGet(bits -> {
             double current = Double.longBitsToDouble(bits);
-            double next = Double.isNaN(current) ? sample : current + SMOOTHING * (sample - current);
+            double next = Double.isNaN(current) ? sample : current + weight * (sample - current);
+            
             return Double.doubleToLongBits(next);
         });
     }
