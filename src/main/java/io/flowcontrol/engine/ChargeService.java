@@ -1,6 +1,8 @@
 package io.flowcontrol.engine;
 
 import io.flowcontrol.FlowControlConfig;
+import io.flowcontrol.engine.AttemptStore.Attempt;
+import io.flowcontrol.engine.AttemptStore.Key;
 import io.flowcontrol.limit.KeyedLimiter;
 import io.flowcontrol.limit.RetryBudget;
 import io.flowcontrol.limit.Priority;
@@ -19,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -54,26 +57,8 @@ public class ChargeService {
         }
     }
 
-    // What we remember about one key: the request, where it was sent, and its result (null while in progress)
-    private record Attempt(long amountCents, Provider provider, ChargeResult result) {
-
-        Attempt withResult(ChargeResult newResult) {
-            return new Attempt(amountCents, provider, newResult);
-        }
-    }
-
-
-    // An idempotency key belongs to one merchant, so two merchants using "order-1" are two different charges
-    private record ChargeKey(String merchant, String key) {
-
-        // The key the provider sees: unique per merchant, and the same every time; the length prefix makes it unambiguous
-        String forProvider() {
-            return merchant.length() + ":" + merchant + ":" + key;
-        }
-    }
-
-    // Every key seen so far; in memory for now, so it's lost on restart (Redis in week 6)
-    private final Map<ChargeKey, Attempt> attempts = new ConcurrentHashMap<>();
+    // Every key seen so far: in this process, or in Redis so all instances share them and a restart keeps them (step 39)
+    private final AttemptStore attempts;
 
     private final Router router;
     private final Duration timeout;
@@ -89,8 +74,8 @@ public class ChargeService {
     // UNKNOWNs waiting to be reconciled: since when, how many lookups so far, and when the next one is due (System.nanoTime())
     private record Pending(long since, int lookups, long nextAt) {}
 
-    private final Map<ChargeKey, Pending> pending = new ConcurrentHashMap<>();
-    private final Set<ChargeKey> deadLetters = ConcurrentHashMap.newKeySet();
+    private final Map<Key, Pending> pending = new ConcurrentHashMap<>();
+    private final Set<Key> deadLetters = ConcurrentHashMap.newKeySet();
     private final FlowControlConfig.Reconcile reconcileSettings;
     private static final Logger log = LoggerFactory.getLogger(ChargeService.class);
 
@@ -101,7 +86,14 @@ public class ChargeService {
     private final TokenBucket globalLimit;
     private final KeyedLimiter merchantLimits;
 
+    // Remembers keys in this process only (the tests and the benchmark)
     public ChargeService(Router router, FlowControlConfig.Settings settings) {
+        this(router, settings, new AttemptStore.InMemory());
+    }
+
+    @Autowired // the server's constructor: the store comes from FlowControlConfig (flowcontrol.idempotency-store)
+    public ChargeService(Router router, FlowControlConfig.Settings settings, AttemptStore attempts) {
+        this.attempts = attempts;
         this.router = router;
         this.timeout = settings.timeout();
         this.spillover = settings.spillover();
@@ -118,7 +110,7 @@ public class ChargeService {
     }
 
     public Charge charge(String merchant, String key, long amountCents, Priority priority) throws InterruptedException {
-        ChargeKey id = new ChargeKey(merchant, key);
+        Key id = new Key(merchant, key);
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
         Provider provider = router.pick();
@@ -149,7 +141,7 @@ public class ChargeService {
                 result = provider.charge(id.forProvider(), amountCents, left, priority);
             } catch (InterruptedException | RuntimeException e) {
                 // The request may already be at the provider, so hold the key as UNKNOWN rather than freeing it
-                attempts.put(id, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
+                attempts.replace(id, sent, sent.withResult(new ChargeResult(ChargeOutcome.UNKNOWN, null, Duration.ZERO)));
                 awaitReconciliation(id);
                 throw e;
             }
@@ -192,7 +184,7 @@ public class ChargeService {
         if (result.outcome().nothingCharged()) {
             attempts.remove(id, sent);
         } else {
-            attempts.put(id, sent.withResult(result));
+            attempts.replace(id, sent, sent.withResult(result)); // we hold the key, so nobody else changed it
             if (result.outcome() == ChargeOutcome.UNKNOWN) {
                 awaitReconciliation(id);
             }
@@ -234,8 +226,8 @@ public class ChargeService {
     // Looks up each UNKNOWN that's due at the provider that has it; returns how many were settled. `now` is a System.nanoTime() value
     public int reconcile(long now) {
         int settled = 0;
-        for (Map.Entry<ChargeKey, Pending> entry : pending.entrySet()) {
-            ChargeKey id = entry.getKey();
+        for (Map.Entry<Key, Pending> entry : pending.entrySet()) {
+            Key id = entry.getKey();
             Pending due = entry.getValue();
             if (due.nextAt() > now) {
                 continue;
@@ -278,7 +270,7 @@ public class ChargeService {
         return deadLetters.size();
     }
 
-    private void awaitReconciliation(ChargeKey id) {
+    private void awaitReconciliation(Key id) {
         long now = System.nanoTime();
         pending.put(id, new Pending(now, 0, now + reconcileSettings.interval(0).toNanos()));
     }
@@ -286,7 +278,7 @@ public class ChargeService {
     // What we know about this merchant's key, asking the provider first if it's still unresolved; empty if never seen
     public Optional<Charge> status(String merchant, String key) {
         // 1. Look up the key in our memory, which may be unresolved (still in progress or UNKNOWN after a timeout)
-        ChargeKey id = new ChargeKey(merchant, key);
+        Key id = new Key(merchant, key);
         Attempt attempt = attempts.get(id);
 
         // 2. If we don't know, or if we do but it's still unresolved, ask the provider what happened to the request with this key
@@ -302,7 +294,7 @@ public class ChargeService {
     }
 
     // Another request with a key we've seen: never charge twice, only report, unless the provider confirms nothing was charged
-    private Charge retry(ChargeKey id, Attempt existing, long amountCents, Priority priority) throws InterruptedException {
+    private Charge retry(Key id, Attempt existing, long amountCents, Priority priority) throws InterruptedException {
 
         // The first request was for a different amount, so this one can't be the same payment
         if (existing.amountCents() != amountCents) {
@@ -328,7 +320,7 @@ public class ChargeService {
     }
 
     // Asks the provider that got the request what happened, and updates what we remember once the answer is final
-    private Attempt resolve(ChargeKey id, Attempt attempt) {
+    private Attempt resolve(Key id, Attempt attempt) {
         
         // 1. Ask the provider what happened to the request with this key, which may still be running or may have finished
         ChargeResult actual = attempt.provider().lookup(id.forProvider()).orElse(NEVER_ARRIVED);
