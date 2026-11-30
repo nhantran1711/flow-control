@@ -38,9 +38,9 @@ public class Main {
 
     // The three providers from the scenario: capacity, mean latency and failure rate (1 - reliability)
     private static final List<ProviderSpec> SPECS = List.of(
-            new ProviderSpec("provider-a", 500, Duration.ofMillis(80), 0.001),   // 99.9% reliable
-            new ProviderSpec("provider-b", 300, Duration.ofMillis(120), 0.005),  // 99.5% reliable
-            new ProviderSpec("provider-c", 200, Duration.ofMillis(50), 0.0001)); // 99.99% reliable
+            new ProviderSpec("provider-a", 500, Duration.ofMillis(80), 0.001, 2.9),   // 99.9% reliable, 2.9% fee
+            new ProviderSpec("provider-b", 300, Duration.ofMillis(120), 0.005, 2.5),  // 99.5% reliable, 2.5% fee
+            new ProviderSpec("provider-c", 200, Duration.ofMillis(50), 0.0001, 3.1)); // 99.99% reliable, 3.1% fee
 
     // Every run lasts this long, half of each run's charges are batch, and each scenario is repeated this many times
     private static final Duration RUN = Duration.ofSeconds(3);
@@ -56,11 +56,11 @@ public class Main {
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
     private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge) {}
 
-    // Fixed weights against the two load-aware routers (live stats; step 19 showed what stale stats do)
+    // Fixed weights, load-aware power of two, and the score (latency, errors, fee, congestion), all with week 2's queue
     private static final List<Setup> SETUPS = List.of(
-            new Setup("smooth weighted + queue", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO),
-            new Setup("least loaded + queue", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ZERO),
-            new Setup("power of two + queue", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO));
+            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO),
+            new Setup("power of two", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO),
+            new Setup("scored", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -90,7 +90,7 @@ public class Main {
                     List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.5))));
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double fee) {}
 
     public static void main(String[] args) throws Exception {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
@@ -127,9 +127,9 @@ public class Main {
                 case QUEUE -> provider.measured().queuedTo(spec.queueRatePerSecond(), TIMEOUT, spec.serviceTime()); // as in the server
             };
             Provider seen = setup.statsAge().isPositive() ? new StaleStats(route, setup.statsAge()) : route;
-            routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT))); // weighted to suit the router, as in the server
+            routes.add(new Router.Weighted(seen, spec.weightFor(setup.routing(), TIMEOUT), spec.feePercent())); // weighted to suit the router, as in the server
         }
-        Router router = Router.create(setup.routing(), routes);
+        Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
         List<Routed> routed;
 
@@ -231,7 +231,16 @@ public class Main {
                 hidden,
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
-                rejectedPercent(routed, Priority.BATCH));
+                rejectedPercent(routed, Priority.BATCH),
+                averageFee(routed));
+    }
+
+    // Average fee of the approved charges, in percent: what the routing choice costs
+    private static double averageFee(List<Routed> routed) {
+        return routed.stream()
+                .filter(r -> r.result().outcome() == ChargeOutcome.APPROVED)
+                .mapToDouble(r -> SPECS.stream().filter(s -> s.id().equals(r.provider().getId())).findFirst().orElseThrow().feePercent())
+                .average().orElse(0);
     }
 
     // Share of this priority's charges that were rejected
@@ -244,15 +253,15 @@ public class Main {
     // One table per load: a row per mode, each cell the median and the range over the repeats
     private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-23s %-20s %-18s %-20s %-16s %-14s %-20s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected");
+        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n",
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected", "avg fee");
 
         for (Setup setup : SETUPS) {
             List<Metrics> runs = results.get(setup);
-            System.out.printf("  %-23s %-20s %-18s %-20s %-16s %-14s %-20s %s%n", setup.label(),
+            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n", setup.label(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
-                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"));
+                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"), spread(runs, Metrics::fee, "%.2f%%"));
         }
     }
 
