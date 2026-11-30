@@ -49,15 +49,22 @@ public class FlowControlConfig {
         }
     }
 
-    /** `flowcontrol.retry`: how many times a FAILED charge is tried again, and how long to wait before each try. */
-    public record Retry(int maxRetries, Duration baseDelay, Duration maxDelay) {
+    /** `flowcontrol.retry`: how many times a FAILED charge is tried again, how long to wait first, and the budget: retries as a share of charges. */
+    public record Retry(int maxRetries, Duration baseDelay, Duration maxDelay, double budget) {
 
-        public static final Retry NONE = new Retry(0, Duration.ofMillis(1), Duration.ofMillis(1));
+        public static final Retry NONE = new Retry(0, Duration.ofMillis(1), Duration.ofMillis(1), 1);
 
         public Retry {
             Objects.requireNonNull(baseDelay, "flowcontrol.retry.base-delay");
             Objects.requireNonNull(maxDelay, "flowcontrol.retry.max-delay");
-            if (maxRetries < 0) throw new IllegalArgumentException("flowcontrol.retry.max-retries cannot be negative");
+
+
+            if (maxRetries < 0) {
+                throw new IllegalArgumentException("flowcontrol.retry.max-retries cannot be negative");
+            }
+            if (!(budget > 0)) {
+                throw new IllegalArgumentException("flowcontrol.retry.budget must be positive (0.1 = retries up to 10% of charges)");
+            }
             if (!baseDelay.isPositive() || maxDelay.compareTo(baseDelay) < 0) {
                 throw new IllegalArgumentException("flowcontrol.retry needs 0 < base-delay <= max-delay");
             }
