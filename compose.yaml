@@ -20,6 +20,25 @@ services:
       interval: 2s
       retries: 30
 
+  kafka:
+    image: apache/kafka:4.1.0
+    environment: # one node that is both broker and controller (KRaft: no ZooKeeper)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092 # the address clients are told to use, so it must be the service's name
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1 # one broker, so one copy of everything
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-broker-api-versions.sh", "--bootstrap-server", "localhost:9092"]
+      interval: 3s
+      retries: 40
+
   flowcontrol-1: &flowcontrol # an anchor: flowcontrol-2 reuses this block and changes only its host port
     build: .
     image: flowcontrol:dev
@@ -29,6 +48,8 @@ services:
       FLOWCONTROL_IDEMPOTENCYSTORE: redis # idempotency records shared by both instances (step 39)
       FLOWCONTROL_LIMITSTORE: ${LIMIT_STORE:-redis} # global and merchant limits shared (step 41); LIMIT_STORE=local to compare
       FLOWCONTROL_INSTANCES: 2 # each instance feeds every provider half its rate
+      FLOWCONTROL_BATCHQUEUE: kafka # batch charges queued in Kafka and charged by both instances (step 42)
+      SPRING_KAFKA_BOOTSTRAPSERVERS: kafka:9092
       SPRING_DATA_REDIS_HOST: redis
       MANAGEMENT_HEALTH_REDIS_ENABLED: "true" # not healthy without its store
     ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
@@ -40,6 +61,8 @@ services:
       simulator:
         condition: service_healthy # don't start sending charges before the providers answer
       redis:
+        condition: service_healthy
+      kafka:
         condition: service_healthy
 
   flowcontrol-2:
