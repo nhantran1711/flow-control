@@ -13,7 +13,9 @@ import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.CapacityGate;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
+import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
+import io.flowcontrol.routing.Router;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
@@ -25,6 +27,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -280,6 +283,118 @@ class ChargeServiceTest {
         assertEquals(Priority.INTERACTIVE, provider.lastPriority);
     }
 
+    // Two providers offered in turn, first `provider` then `second`, like a router with two choices
+    private final FakeProvider second = new FakeProvider("fake-2");
+    private final List<Provider> turns = List.of(provider, second);
+    private final AtomicInteger turn = new AtomicInteger();
+    private final Router twoProviders = () -> turns.get(turn.getAndIncrement() % 2);
+
+    @AfterEach
+    void closeSecond() {
+        second.close();
+    }
+
+    // Refused for capacity (nothing charged), the charge spills over to the other provider and is approved there
+    @Test
+    void refusedChargeSpillsOverToAnotherProvider() throws InterruptedException {
+        ChargeService spilling = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(result(ChargeOutcome.REJECTED, null));
+        second.answers(approved("ref-2"));
+
+        Charge charge = spilling.charge(MERCHANT, KEY, AMOUNT);
+
+        assertEquals(ChargeOutcome.APPROVED, charge.outcome());
+        assertEquals("fake-2", charge.provider());
+        assertEquals(1, provider.charges);
+        assertEquals(1, second.charges);
+        assertEquals("ref-2", spilling.charge(MERCHANT, KEY, AMOUNT).reference(), "a retry replays the spilled charge");
+    }
+
+    // After spilling, the record points at the provider that has the request, so resolving an UNKNOWN asks that one
+    @Test
+    void spilledUnknownIsLookedUpAtTheProviderThatGotIt() throws InterruptedException {
+        ChargeService spilling = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(result(ChargeOutcome.REJECTED, null));
+        second.answers(unknown());
+        spilling.charge(MERCHANT, KEY, AMOUNT);
+        second.lookupAnswer = Optional.of(approved("ref-2").call());
+
+        assertEquals("ref-2", spilling.status(MERCHANT, KEY).orElseThrow().reference());
+        assertEquals(null, provider.lookedUpKey, "the first provider never had it, so it isn't asked");
+    }
+
+    // The next provider gets only what's left of the caller's timeout, not a fresh one
+    @Test
+    void spilloverGetsOnlyTheTimeLeft() throws InterruptedException {
+        ChargeService spilling = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(() -> { Thread.sleep(50); return result(ChargeOutcome.REJECTED, null).call(); }); // refused after 50 ms
+        second.answers(approved("ref-2"));
+
+        spilling.charge(MERCHANT, KEY, AMOUNT);
+
+        assertTrue(second.lastTimeout.toMillis() <= 200, "250 ms minus the 50 spent at the first, was " + second.lastTimeout.toMillis());
+    }
+
+    // A status check while the charge is still in progress (e.g. waiting in our queue, so the provider hasn't seen it yet)
+    // must not free the key: otherwise a retry would charge again while the first is still on its way
+    @Test
+    void statusWhileInProgressNeverFreesTheKey() throws Exception {
+        CountDownLatch atProvider = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        provider.answers(() -> { atProvider.countDown(); release.await(); return approved("ref-1").call(); });
+        provider.lookupAnswer = Optional.empty(); // the provider has no record yet, as when the request is still in our queue
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Charge> first = executor.submit(() -> service.charge(MERCHANT, KEY, AMOUNT));
+            try {
+                assertTrue(atProvider.await(5, TimeUnit.SECONDS));
+
+                assertEquals(ChargeOutcome.UNKNOWN, service.status(MERCHANT, KEY).orElseThrow().outcome(), "still processing");
+                IdempotencyConflict e = assertThrows(IdempotencyConflict.class, () -> service.charge(MERCHANT, KEY, AMOUNT));
+                assertEquals(IdempotencyConflict.Reason.IN_PROGRESS, e.reason(), "the key is still held");
+            } finally {
+                release.countDown(); // even if an assertion failed, so the test fails instead of hanging
+            }
+            assertEquals("ref-1", first.get(5, TimeUnit.SECONDS).reference());
+        }
+        assertEquals(1, provider.charges);
+    }
+
+    // FAILED and UNKNOWN never spill: a failure is a retry decision (week 4), and an UNKNOWN may already be charged
+    @Test
+    void failedAndUnknownNeverSpill() throws InterruptedException {
+        ChargeService spilling = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(result(ChargeOutcome.FAILED, null), unknown());
+
+        assertEquals(ChargeOutcome.FAILED, spilling.charge(MERCHANT, "k1", AMOUNT).outcome());
+        turn.set(0);
+        assertEquals(ChargeOutcome.UNKNOWN, spilling.charge(MERCHANT, "k2", AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
+    // If every provider refuses, each is tried once, the answer is REJECTED, and the key is freed
+    @Test
+    void givesUpWhenEveryProviderRefuses() throws InterruptedException {
+        ChargeService spilling = new ChargeService(twoProviders, settings(1_000, 1_000));
+        provider.answers(result(ChargeOutcome.REJECTED, null));
+        second.answers(result(ChargeOutcome.REJECTED, null));
+
+        assertEquals(ChargeOutcome.REJECTED, spilling.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(1, provider.charges);
+        assertEquals(1, second.charges);
+        assertTrue(spilling.status(MERCHANT, KEY).isEmpty(), "nothing charged, so the key is free");
+    }
+
+    // With spillover switched off, a refusal is the answer
+    @Test
+    void noSpilloverWhenSwitchedOff() throws InterruptedException {
+        ChargeService plain = new ChargeService(twoProviders, settings(1_000, 1_000, false));
+        provider.answers(result(ChargeOutcome.REJECTED, null));
+
+        assertEquals(ChargeOutcome.REJECTED, plain.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
     // A key that was never used has no status
     @Test
     void statusOfUnusedKeyIsEmpty() {
@@ -314,9 +429,14 @@ class ChargeServiceTest {
         private final List<String> sentKeys = new CopyOnWriteArrayList<>(); // keys the provider saw
         private volatile String lookedUpKey;
         private volatile Priority lastPriority; // what the service passed on
+        private volatile Duration lastTimeout;  // the time it was given
 
         FakeProvider() {
-            super("fake", Duration.ZERO, 0, 0, new CapacityGate(1, 0, Duration.ZERO));
+            this("fake");
+        }
+
+        FakeProvider(String id) {
+            super(id, Duration.ZERO, 0, 0, new CapacityGate(1, 0, Duration.ZERO));
         }
 
         void answers(Answer... next) {
@@ -325,6 +445,7 @@ class ChargeServiceTest {
 
         @Override
         public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
+            lastTimeout = timeout;
             Answer next;
             synchronized (this) {
                 charges++;
@@ -359,9 +480,13 @@ class ChargeServiceTest {
         return () -> new ChargeResult(outcome, reference, Duration.ofMillis(10));
     }
 
-    // Only the timeout and the limits matter to ChargeService; the provider list just has to be valid
+    // Only the timeout, the limits and spillover matter to ChargeService; the provider list just has to be valid
     private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond) {
-        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond,
-                List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0)));
+        return settings(globalLimitPerSecond, merchantLimitPerSecond, true);
+    }
+
+    private static Settings settings(int globalLimitPerSecond, int merchantLimitPerSecond, boolean spillover) {
+        return new Settings(Duration.ofMillis(250), Duration.ofMillis(200), 0, globalLimitPerSecond, merchantLimitPerSecond, Router.Strategy.ROUND_ROBIN, spillover,
+                List.of(new ProviderSpec("fake", 1, Duration.ofMillis(1), 0, 0)));
     }
 }
