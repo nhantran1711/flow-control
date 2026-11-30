@@ -26,7 +26,7 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, ControllerSettings controller, List<ProviderSpec> providers) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
@@ -34,6 +34,7 @@ public class FlowControlConfig {
             Objects.requireNonNull(routing, "flowcontrol.routing");
             Objects.requireNonNull(retry, "flowcontrol.retry");
             Objects.requireNonNull(reconcile, "flowcontrol.reconcile");
+            controller = controller == null ? ControllerSettings.OFF : controller; // left out of the yml: observe only
 
             // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
             if (globalLimitPerSecond < 1) {
@@ -78,6 +79,12 @@ public class FlowControlConfig {
             long cap = Math.min(maxDelay.toNanos(), baseDelay.toNanos() << Math.min(retry, 30));
             return Duration.ofNanos(cap / 2 + (long) (random * (cap / 2)));
         }
+    }
+
+    /** `flowcontrol.controller`: whether the control loop may change provider rates (AIMD), or only observes. */
+    public record ControllerSettings(boolean adaptiveRates) {
+
+        public static final ControllerSettings OFF = new ControllerSettings(false);
     }
 
     /** `flowcontrol.reconcile`: how soon an UNKNOWN is first looked up, the longest gap between lookups, and when to give up on it. */
@@ -189,6 +196,6 @@ public class FlowControlConfig {
             controlled.add(new Controller.Controlled(providers.all().get(i), settings.providers().get(i).meanLatency(), settings.providers().get(i).capacityPerSecond()));
         }
         
-        return new Controller(controlled);
+        return new Controller(controlled, settings.controller().adaptiveRates());
     }
 }
