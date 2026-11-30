@@ -63,17 +63,19 @@ public class Main {
     // Circuit breakers: none, each deciding alone (step 25), or as one group that never opens them all (step 27b)
     private enum Breakers { NONE, ALONE, GROUP }
 
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, Breakers breakers, Retry retry) {}
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, Breakers breakers, Retry retry, boolean reconcile) {}
 
     // Step 26's retries (up to 2, waiting 5-10 ms then 10-20 ms) without a budget worth the name, and with step 27's 10% budget
     private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
     private static final Retry BUDGETED = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 0.1);
 
-    // All scored + spill + budgeted retries; only the breakers change: none, each alone, or grouped
+    // The week 4 chain: week 1, week 3's best, then each week 4 piece added in turn (breakers grouped, budgeted retries, reconciler)
     private static final List<Setup> SETUPS = List.of(
-            new Setup("no breakers", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.NONE, BUDGETED),
-            new Setup("breakers alone", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.ALONE, BUDGETED),
-            new Setup("breakers grouped", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED));
+            new Setup("week 1", Router.Strategy.ROUND_ROBIN, Shedding.NONE, Duration.ZERO, false, Breakers.NONE, Retry.NONE, false),
+            new Setup("week 3", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.NONE, Retry.NONE, false),
+            new Setup("+ breakers", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, Retry.NONE, false),
+            new Setup("+ retries", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, false),
+            new Setup("+ reconciler", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -106,10 +108,14 @@ public class Main {
             new Load("900/s, everyone is flaky: every provider fails 40% from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
                     List.of(new Fault("provider-a", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4),
                             new Fault("provider-b", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4),
-                            new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4))));
+                            new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.4))),
+            new Load("900/s, B flaps: fails everything for 200 ms, three times between 1 s and 2 s", e -> e * 900 / 1_000_000_000L,
+                    List.of(new Fault("provider-b", Duration.ofMillis(1_000), Duration.ofMillis(1_200), 1, 1.0),
+                            new Fault("provider-b", Duration.ofMillis(1_400), Duration.ofMillis(1_600), 1, 1.0),
+                            new Fault("provider-b", Duration.ofMillis(1_800), Duration.ofMillis(2_000), 1, 1.0))));
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected, double sendsPerCharge) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double stillUnknown, double sendsPerCharge) {}
 
     public static void main(String[] args) throws Exception {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
@@ -173,7 +179,11 @@ public class Main {
             providers.forEach(SimulatedProvider::close);
         }
 
-        return measure(providers, routed);
+        // Every provider has finished now; with the reconciler on, let it look everything up once (as if 5 s had passed)
+        if (setup.reconcile()) {
+            service.reconcile(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+        }
+        return measure(providers, routed, service.openUnknowns());
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
@@ -237,7 +247,7 @@ public class Main {
     }
 
     // Compares what the caller saw with what the providers' books say actually happened
-    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed) {
+    private static Metrics measure(List<SimulatedProvider> providers, List<Routed> routed, int stillUnknown) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
@@ -264,7 +274,7 @@ public class Main {
                 hidden,
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
-                rejectedPercent(routed, Priority.BATCH),
+                stillUnknown, // UNKNOWNs nobody has settled: without the reconciler, all of them until a client asks
                 // How many requests reached a provider per charge: 1.0 = no retries or spillover; above that is amplification
                 total == 0 ? 0 : (double) providers.stream().mapToInt(SimulatedProvider::requestsReceived).sum() / total);
     }
@@ -280,14 +290,14 @@ public class Main {
     private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
         System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected", "sends/charge");
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "still unknown", "sends/charge");
 
         for (Setup setup : SETUPS) {
             List<Metrics> runs = results.get(setup);
             System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-20s %s%n", setup.label(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
-                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"), spread(runs, Metrics::sendsPerCharge, "%.2f"));
+                    spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::sendsPerCharge, "%.2f"));
         }
     }
 
