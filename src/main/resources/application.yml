@@ -10,7 +10,10 @@ spring:
     bootstrap-servers: localhost:9092
     consumer:
       auto-offset-reset: earliest # a new group starts at the oldest batch charge still in the topic, not only new ones
-      max-poll-records: 100       # how many batch charges one consumer works on side by side
+      max-poll-records: 15        # batch charges one consumer works on side by side: x 6 consumers = 90 in flight, about what the providers hold (Little's law)
+      properties:
+        session.timeout.ms: 10000   # a consumer silent this long is dead and its partitions move (default 45 s)
+        heartbeat.interval.ms: 3000
     producer:
       acks: all # 202 only once the broker has stored it
       properties:
