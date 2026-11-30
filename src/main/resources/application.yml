@@ -14,7 +14,7 @@ flowcontrol:
   max-queue-wait: 200ms # how long a request may wait in a provider's line for a free worker
   decline-rate: 0.02    # share of charges the customer's bank declines
   global-limit-per-second: 1000 # new charges the whole API accepts; over it → 429 THROTTLED (the providers' total capacity)
-  routing: smooth-weighted # round-robin, random, weighted-random or smooth-weighted (weights = capacity)
+  routing: smooth-weighted # round-robin, random, weighted-random, smooth-weighted, least-loaded or power-of-two (weights = capacity)
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
   providers:
     - id: provider-a

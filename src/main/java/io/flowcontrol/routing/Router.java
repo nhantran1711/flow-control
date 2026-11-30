@@ -29,7 +29,14 @@ public interface Router {
     }
 
     /** The routers to choose from in config, e.g. {@code flowcontrol.routing: smooth-weighted}. */
-    enum Strategy { ROUND_ROBIN, RANDOM, WEIGHTED_RANDOM, SMOOTH_WEIGHTED }
+    enum Strategy {
+        ROUND_ROBIN, RANDOM, WEIGHTED_RANDOM, SMOOTH_WEIGHTED, LEAST_LOADED, POWER_OF_TWO;
+
+        // Load-aware routers compare requests held, so their weight must be how many a provider can hold, not its rate
+        public boolean loadAware() {
+            return this == LEAST_LOADED || this == POWER_OF_TWO;
+        }
+    }
 
     // Builds the router for a strategy; the ones that ignore weights just use the providers
     static Router create(Strategy strategy, List<Weighted> providers) {
@@ -39,6 +46,8 @@ public interface Router {
             case RANDOM -> random(plain);
             case WEIGHTED_RANDOM -> weightedRandom(providers);
             case SMOOTH_WEIGHTED -> smoothWeighted(providers);
+            case LEAST_LOADED -> leastLoaded(providers);
+            case POWER_OF_TWO -> powerOfTwo(providers);
         };
     }
 
@@ -106,6 +115,46 @@ public interface Router {
                 return choices.get(best).provider();
             }
         };
+    }
+
+    // Checks every provider and picks the least loaded: reacts to load as it happens, but every router reading the same stale numbers picks the same one
+    static Router leastLoaded(List<Weighted> providers) {
+        List<Weighted> choices = copyOfNonEmpty(providers);
+        return () -> {
+            Weighted best = choices.getFirst();
+            for (Weighted candidate : choices) {
+                if (load(candidate) < load(best)) {
+                    best = candidate;
+                }
+            }
+            return best.provider();
+        };
+    }
+
+    // Power of two choices: two providers at random, the less loaded one goes; almost as good as checking all, and it doesn't herd
+    static Router powerOfTwo(List<Weighted> providers) {
+        List<Weighted> choices = copyOfNonEmpty(providers);
+        if (choices.size() == 1) {
+            return () -> choices.getFirst().provider();
+        }
+        return () -> {
+            ThreadLocalRandom random = ThreadLocalRandom.current();
+            int first = random.nextInt(choices.size());
+            int second = random.nextInt(choices.size() - 1);
+            if (second >= first) {
+                second++; // two different providers
+            }
+            Weighted x = choices.get(first), y = choices.get(second);
+            return (load(x) <= load(y) ? x : y).provider();
+        };
+    }
+
+    // How full a provider would be with one more request: (in flight + queued + 1) / weight, where weight = what it can hold.
+    // One that would refuse it right now ranks after every one that wouldn't: refusing fast must not look idle (a "black hole")
+    private static double load(Weighted candidate) {
+        Provider.Stats stats = candidate.provider().stats();
+        double relative = (stats.inFlight() + stats.queued() + 1.0) / candidate.weight();
+        return stats.full() ? 1e9 + relative : relative; // 1e9 is far above any real load, so a full provider goes only when all are full
     }
 
     private static <T> List<T> copyOfNonEmpty(List<? extends T> items) {
