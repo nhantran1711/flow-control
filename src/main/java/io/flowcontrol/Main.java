@@ -1,6 +1,9 @@
 package io.flowcontrol;
 
 import io.flowcontrol.FlowControlConfig.ProviderSpec;
+import io.flowcontrol.FlowControlConfig.Settings;
+import io.flowcontrol.engine.ChargeService;
+import io.flowcontrol.engine.ChargeService.Charge;
 import io.flowcontrol.limit.Priority;
 import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
@@ -48,19 +51,20 @@ public class Main {
     private static final int REPEATS = 3;
 
     // One charge's result, which provider it was sent to, and how urgent it was
-    private record Routed(Provider provider, Priority priority, ChargeResult result) {}
+    private record Routed(String providerId, Priority priority, ChargeResult result) {}
 
     // What happens to traffic over a provider's capacity: none (week 1), reject at 100% (step 11) or 90%, or week 2's queue + priority
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
 
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge) {}
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover) {}
 
     // Fixed weights, load-aware power of two, and the score (latency, errors, fee, congestion), all with week 2's queue
     private static final List<Setup> SETUPS = List.of(
-            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO),
-            new Setup("power of two", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO),
-            new Setup("scored", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO));
+            new Setup("smooth weighted", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, false),
+            new Setup("smooth + spill", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO, true),
+            new Setup("scored", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, false),
+            new Setup("scored + spill", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -131,11 +135,15 @@ public class Main {
         }
         Router router = Router.create(setup.routing(), routes, TIMEOUT);
 
+        // The real engine, so spillover and idempotency are part of what's measured; the API's own limits are set out of the way
+        Settings settings = new Settings(TIMEOUT, MAX_QUEUE_WAIT, DECLINE_RATE, 1_000_000, 1_000_000, setup.routing(), setup.spillover(), SPECS);
+        ChargeService service = new ChargeService(router, settings);
+
         List<Routed> routed;
 
         // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
         try {
-            routed = sendLoad(router, load, providers);
+            routed = sendLoad(service, load, providers);
         } finally {
             providers.forEach(SimulatedProvider::close);
         }
@@ -149,7 +157,7 @@ public class Main {
     }
 
     // Send charges on the load's schedule for one run, letting the router pick each one's provider
-    private static List<Routed> sendLoad(Router router, Load load, List<SimulatedProvider> providers) throws Exception {
+    private static List<Routed> sendLoad(ChargeService service, Load load, List<SimulatedProvider> providers) throws Exception {
         List<Future<Routed>> futures = new ArrayList<>();
         Set<SimulatedProvider> degraded = new HashSet<>();
 
@@ -165,10 +173,10 @@ public class Main {
                 while (futures.size() < due) {
                     Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
 
-                    // Pick on the charge's own thread, just before charging, as the server does; picking here would decide a whole burst before any of it shows up in the stats
+                    // The service picks on the charge's own thread, just before charging, as the server does
                     futures.add(executor.submit(() -> {
-                        Provider provider = router.pick();
-                        return new Routed(provider, priority, provider.charge(UUID.randomUUID().toString(), 1_000, TIMEOUT, priority)); // a new payment, $10.00
+                        Charge charge = service.charge("bench", UUID.randomUUID().toString(), 1_000, priority); // a new payment, $10.00
+                        return new Routed(charge.provider(), priority, new ChargeResult(charge.outcome(), charge.reference(), charge.latency()));
                     }));
                 }
                 Thread.sleep(1);
@@ -239,7 +247,7 @@ public class Main {
     private static double averageFee(List<Routed> routed) {
         return routed.stream()
                 .filter(r -> r.result().outcome() == ChargeOutcome.APPROVED)
-                .mapToDouble(r -> SPECS.stream().filter(s -> s.id().equals(r.provider().getId())).findFirst().orElseThrow().feePercent())
+                .mapToDouble(r -> SPECS.stream().filter(s -> s.id().equals(r.providerId())).findFirst().orElseThrow().feePercent())
                 .average().orElse(0);
     }
 
