@@ -1,5 +1,6 @@
 package io.flowcontrol.provider;
 
+import io.flowcontrol.limit.CircuitBreaker;
 import io.flowcontrol.limit.PacedQueue;
 import io.flowcontrol.limit.Priority;
 import io.flowcontrol.limit.TokenBucket;
@@ -63,6 +64,16 @@ public interface Provider extends AutoCloseable {
         int maxQueued = slack.isPositive() ? (int) Math.round(perSecond * slack.toNanos() / 1e9) : 0; // more would expire anyway
         Duration headStart = slack.isPositive() ? slack.dividedBy(2) : Duration.ZERO; // batch keeps half its slack once it can't be overtaken
         return new RateLimited(this, new PacedQueue(TokenBucket.perSecond(perSecond), maxQueued, headStart), serviceTime);
+    }
+
+    // Puts a circuit breaker in front: while it's open, charges are refused here, and the provider reports itself full
+    default Provider guardedBy(CircuitBreaker breaker) {
+        return new Guarded(this, breaker);
+    }
+
+    // The breaker used for real providers: over the last 20 charges (at least 10), half failing opens it for 500 ms, then 3 trials
+    default Provider guarded() {
+        return guardedBy(new CircuitBreaker(20, 10, 0.5, Duration.ofMillis(500), 3));
     }
 
     /** A decorator: waits its turn in the queue first; a charge refused or expired there is REJECTED and charged nothing. */
