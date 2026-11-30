@@ -24,12 +24,13 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, List<ProviderSpec> providers) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
             Objects.requireNonNull(maxQueueWait, "flowcontrol.max-queue-wait");
             Objects.requireNonNull(routing, "flowcontrol.routing");
+            Objects.requireNonNull(retry, "flowcontrol.retry");
 
             // Missing from the yml binds as 0, which would refuse every charge, so fail at startup instead
             if (globalLimitPerSecond < 1) {
@@ -45,6 +46,27 @@ public class FlowControlConfig {
             }
 
             providers = List.copyOf(providers); // immutable, so nobody can change the settings after startup
+        }
+    }
+
+    /** `flowcontrol.retry`: how many times a FAILED charge is tried again, and how long to wait before each try. */
+    public record Retry(int maxRetries, Duration baseDelay, Duration maxDelay) {
+
+        public static final Retry NONE = new Retry(0, Duration.ofMillis(1), Duration.ofMillis(1));
+
+        public Retry {
+            Objects.requireNonNull(baseDelay, "flowcontrol.retry.base-delay");
+            Objects.requireNonNull(maxDelay, "flowcontrol.retry.max-delay");
+            if (maxRetries < 0) throw new IllegalArgumentException("flowcontrol.retry.max-retries cannot be negative");
+            if (!baseDelay.isPositive() || maxDelay.compareTo(baseDelay) < 0) {
+                throw new IllegalArgumentException("flowcontrol.retry needs 0 < base-delay <= max-delay");
+            }
+        }
+
+        // Exponential backoff with jitter: cap = min(max, base x 2^retry), then a random wait between cap / 2 and cap (random is 0..1)
+        public Duration delay(int retry, double random) {
+            long cap = Math.min(maxDelay.toNanos(), baseDelay.toNanos() << Math.min(retry, 30));
+            return Duration.ofNanos(cap / 2 + (long) (random * (cap / 2)));
         }
     }
 
@@ -102,7 +124,8 @@ public class FlowControlConfig {
         for (ProviderSpec spec : settings.providers()) {
             SimulatedProvider provider = SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait());
             // Never send more than it can handle; a burst waits in line while there's still time to finish
-            all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime())); // measured inside the limit: only what was really sent
+            // Measured inside the limit (only what was really sent); the breaker outside it, so an open breaker refuses before queueing
+            all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()).guarded());
             log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
         }
 
