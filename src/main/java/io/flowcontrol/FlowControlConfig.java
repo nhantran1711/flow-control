@@ -3,9 +3,11 @@ package io.flowcontrol;
 import io.flowcontrol.control.Controller;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.limit.CircuitBreaker;
+import io.flowcontrol.provider.HttpProvider;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
+import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,7 +29,7 @@ public class FlowControlConfig {
 
     /** The `flowcontrol:` block of application.yml; the compact constructor stops startup if it's invalid. */
     @ConfigurationProperties("flowcontrol")
-    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, ControllerSettings controller, List<ProviderSpec> providers) {
+    public record Settings(Duration timeout, Duration maxQueueWait, double declineRate, int globalLimitPerSecond, int merchantLimitPerSecond, Router.Strategy routing, boolean spillover, Retry retry, Reconcile reconcile, ControllerSettings controller, List<ProviderSpec> providers, URI simulatorUrl) {
 
         public Settings {
             Objects.requireNonNull(timeout, "flowcontrol.timeout");
@@ -161,11 +163,14 @@ public class FlowControlConfig {
 
         // Create a provider for each entry in the settings, and log what was created so the user can see it
         for (ProviderSpec spec : settings.providers()) {
-            SimulatedProvider provider = SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait());
+            // In this process, or the shared provider service (step 37) when flowcontrol.simulator-url is set
+            Provider provider = settings.simulatorUrl() == null
+                    ? SimulatedProvider.withCapacity(spec.id(), spec.capacityPerSecond(), spec.meanLatency(), spec.failureRate(), settings.declineRate(), settings.maxQueueWait())
+                    : new HttpProvider(spec.id(), settings.simulatorUrl());
             // Never send more than it can handle; a burst waits in line while there's still time to finish
             // Measured inside the limit (only what was really sent); the breaker outside it, so an open breaker refuses before queueing
             all.add(provider.measured().queuedTo(spec.queueRatePerSecond(), settings.timeout(), spec.serviceTime()).guarded(breakers));
-            log.info("Provider {}: {} req/s, mean {} ms, failure rate {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate());
+            log.info("Provider {}: {} req/s, mean {} ms, failure rate {}, at {}", spec.id(), spec.capacityPerSecond(), spec.meanLatency().toMillis(), spec.failureRate(), settings.simulatorUrl() == null ? "in process" : settings.simulatorUrl());
         }
 
         return new Providers(List.copyOf(all), breakers);
