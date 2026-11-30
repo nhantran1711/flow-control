@@ -47,8 +47,8 @@ services:
       FLOWCONTROL_MERCHANTLIMITPERSECOND: ${MERCHANT_LIMIT:-200} # MERCHANT_LIMIT=5 docker compose up ... to make the limit visible in a demo
       FLOWCONTROL_IDEMPOTENCYSTORE: redis # idempotency records shared by both instances (step 39)
       FLOWCONTROL_LIMITSTORE: ${LIMIT_STORE:-redis} # global and merchant limits shared (step 41); LIMIT_STORE=local to compare
-      FLOWCONTROL_INSTANCES: 2 # each instance feeds every provider half its rate
-      FLOWCONTROL_BATCHQUEUE: kafka # batch charges queued in Kafka and charged by both instances (step 42)
+      FLOWCONTROL_INSTANCES: ${INSTANCES:-2} # each instance feeds every provider 1/N of its rate
+      FLOWCONTROL_BATCHQUEUE: ${BATCH_QUEUE:-kafka} # batch charges queued in Kafka and charged by both instances (step 42); direct for benchmarks
       SPRING_KAFKA_BOOTSTRAPSERVERS: kafka:9092
       SPRING_DATA_REDIS_HOST: redis
       MANAGEMENT_HEALTH_REDIS_ENABLED: "true" # not healthy without its store
