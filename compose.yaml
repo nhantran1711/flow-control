@@ -1,4 +1,4 @@
-# docker compose up --build: the provider simulator and one FlowControl instance that calls it over HTTP
+# docker compose up --build: the provider simulator, two FlowControl instances, and nginx in front of them on :8080
 services:
   simulator:
     build: .
@@ -11,12 +11,12 @@ services:
       interval: 2s
       retries: 30
 
-  flowcontrol:
+  flowcontrol-1: &flowcontrol # an anchor: flowcontrol-2 reuses this block and changes only its host port
     build: .
     image: flowcontrol:dev
     environment:
       FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
-    ports: ["8080:8080"]
+    ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8080/actuator/health"]
       interval: 2s
@@ -24,3 +24,17 @@ services:
     depends_on:
       simulator:
         condition: service_healthy # don't start sending charges before the providers answer
+
+  flowcontrol-2:
+    <<: *flowcontrol
+    ports: ["8082:8080"]
+
+  nginx:
+    image: nginx:1.29-alpine
+    volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
+    ports: ["8080:80"] # clients use :8080 as before; nginx takes turns between the instances
+    depends_on:
+      flowcontrol-1:
+        condition: service_healthy
+      flowcontrol-2:
+        condition: service_healthy
