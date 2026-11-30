@@ -15,6 +15,7 @@ public class MeasuredProvider implements Provider {
     private final Provider delegate;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicLong samples = new AtomicLong();
+    private final AtomicLong congestion = new AtomicLong(); // charges that timed out or the provider refused: signs of overload
 
     // Moving averages stored as the bits of a double, so they can be updated with compare-and-set instead of a lock
     private final AtomicLong latencyNanos = new AtomicLong(Double.doubleToLongBits(Double.NaN));
@@ -41,6 +42,9 @@ public class MeasuredProvider implements Provider {
         try {
             ChargeResult result = delegate.charge(idempotencyKey, amountCents, timeout, priority);
             record(result.latency(), isError(result.outcome()));
+            if (result.outcome() == ChargeOutcome.UNKNOWN || result.outcome() == ChargeOutcome.REJECTED) {
+                congestion.incrementAndGet();
+            }
             recorded = true;
             return result;
         } finally {
@@ -64,7 +68,8 @@ public class MeasuredProvider implements Provider {
         return new Stats(inFlight.get(), 0, false,
                 Double.isNaN(latency) ? Duration.ZERO : Duration.ofNanos((long) latency),
                 Double.isNaN(errors) ? 0 : errors,
-                samples.get());
+                samples.get(),
+                congestion.get());
     }
 
     @Override

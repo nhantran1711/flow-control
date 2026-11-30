@@ -6,7 +6,8 @@ import java.util.function.LongSupplier;
 /** A rate limiter: tokens refill at a steady rate up to a burst size, and each request spends one or is refused. */
 public class TokenBucket {
 
-    private double tokensPerNano; // changeable by setRate
+    private double ratePerSecond; // as given, so reading it back is exact (x / 1e9 * 1e9 isn't always x); changeable by setRate
+    private double tokensPerNano; // derived from ratePerSecond
     private final int burst;
     private final LongSupplier clock;
 
@@ -36,6 +37,7 @@ public class TokenBucket {
             throw new IllegalArgumentException("burst must be at least 1");
         }
 
+        this.ratePerSecond = ratePerSecond;
         this.tokensPerNano = ratePerSecond / 1e9;
         this.burst = burst;
         this.clock = clock;
@@ -66,11 +68,12 @@ public class TokenBucket {
             throw new IllegalArgumentException("ratePerSecond must be positive");
         }
         refill();
-        tokensPerNano = ratePerSecond / 1e9;
+        this.ratePerSecond = ratePerSecond;
+        this.tokensPerNano = ratePerSecond / 1e9;
     }
 
     public synchronized double ratePerSecond() {
-        return tokensPerNano * 1e9;
+        return ratePerSecond;
     }
 
     // A full bucket behaves exactly like a brand-new one, so it can be thrown away and recreated later
