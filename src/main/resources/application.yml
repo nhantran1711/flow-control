@@ -16,6 +16,10 @@ flowcontrol:
   global-limit-per-second: 1000 # new charges the whole API accepts; over it → 429 THROTTLED (the providers' total capacity)
   routing: scored # round-robin, random, weighted-random, smooth-weighted, least-loaded, power-of-two or scored
   spillover: true # if a provider refuses for capacity (nothing charged), try another with the time left
+  retry: # a FAILED charge (nothing charged) is tried again on another provider, never an UNKNOWN
+    max-retries: 2
+    base-delay: 10ms # waits 5-10 ms before the 1st retry, 10-20 ms before the 2nd, at most max-delay
+    max-delay: 50ms
   merchant-limit-per-second: 200 # new charges one merchant may send, so no single merchant can take more than a fifth
   providers:
     - id: provider-a
