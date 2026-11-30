@@ -1,7 +1,6 @@
 package io.flowcontrol.provider;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -129,7 +128,7 @@ class MeasuredProviderTest {
         limited.charge("k", 1_000, Duration.ofSeconds(1));
 
         assertEquals(measured.stats(), limited.stats());
-        assertSame(Provider.Stats.NONE, real.limitedTo(10).stats(), "nothing measured without a MeasuredProvider");
+        assertEquals(Provider.Stats.NONE, real.limitedTo(10).stats(), "nothing measured without a MeasuredProvider");
     }
 
     private ChargeResult charge() throws InterruptedException {

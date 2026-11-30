@@ -140,6 +140,32 @@ class PacedQueueTest {
         }
     }
 
+    // full() says whether a newcomer would be refused right now: not while a token is free, yes once the line is full too
+    @Test
+    void fullMeansANewcomerWouldBeRefused() throws Exception {
+        PacedQueue queue = new PacedQueue(bucket, 1);
+        assertFalse(queue.full(), "a token is free");
+
+        queue.await(inMillis(1_000)); // spends it
+        assertFalse(queue.full(), "no token, but there's room in line");
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Boolean> waiting = executor.submit(() -> queue.await(inMillis(2_000)));
+            awaitQueued(queue, 1);
+            assertTrue(queue.full(), "no token and the line is full");
+            assertTrue(waiting.get(1, TimeUnit.SECONDS));
+        }
+    }
+
+    // A request that arrives already past its deadline is refused even when a token is free: sending it could only make an UNKNOWN
+    @Test
+    void lateArrivalIsRefusedEvenWithAFreeToken() throws InterruptedException {
+        PacedQueue queue = new PacedQueue(bucket, 5);
+
+        assertFalse(queue.await(System.nanoTime() - 1)); // the deadline has already passed
+        assertTrue(queue.await(inMillis(1_000)), "and the token it didn't spend is still there");
+    }
+
     // A request whose deadline passes in line is dropped, so it's never sent too late to finish
     @Test
     void expiredRequestIsDropped() throws InterruptedException {
