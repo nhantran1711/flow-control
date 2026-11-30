@@ -10,10 +10,12 @@ import io.flowcontrol.routing.Router;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,26 +56,41 @@ public class Main {
     // One row of the benchmark: which router, how overload is handled, and how old the router's stats are (zero = live)
     private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge) {}
 
-    // Step 18's best, then the load-aware routers with live stats and with stats refreshed every 100 ms (as several router instances sharing numbers would see them)
+    // Fixed weights against the two load-aware routers (live stats; step 19 showed what stale stats do)
     private static final List<Setup> SETUPS = List.of(
             new Setup("smooth weighted + queue", Router.Strategy.SMOOTH_WEIGHTED, Shedding.QUEUE, Duration.ZERO),
-            new Setup("least loaded, live", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ZERO),
-            new Setup("power of two, live", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO),
-            new Setup("least loaded, 100 ms old", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ofMillis(100)),
-            new Setup("power of two, 100 ms old", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ofMillis(100)));
+            new Setup("least loaded + queue", Router.Strategy.LEAST_LOADED, Shedding.QUEUE, Duration.ZERO),
+            new Setup("power of two + queue", Router.Strategy.POWER_OF_TWO, Shedding.QUEUE, Duration.ZERO));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
-    private record Load(String name, LongUnaryOperator arrivedBy) {}
+    private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
+
+        Load(String name, LongUnaryOperator arrivedBy) {
+            this(name, arrivedBy, List.of());
+        }
+    }
+
+    // Trouble injected into one provider for part of the run: answers latencyFactor x slower and failureRate of charges failing
+    private record Fault(String provider, Duration from, Duration until, double latencyFactor, double failureRate) {
+
+        boolean activeAt(long elapsedNanos) {
+            return elapsedNanos >= from.toNanos() && elapsedNanos < until.toNanos();
+        }
+    }
 
     // The providers can handle 1,000 req/s together
     private static final List<Load> LOADS = List.of(
             new Load("steady 900/s (fits on average)", e -> e * 900 / 1_000_000_000L),
             new Load("steady 2,000/s (2x overload)", e -> e * 2_000 / 1_000_000_000L),
             new Load("bursts: 450/s arriving in clumps every 200 ms", e -> (e / 200_000_000L + 1) * 90),
-            new Load("spike: 600/s, then 3,000/s for 1 s, then 600/s", Main::spikeArrivals));
+            new Load("spike: 600/s, then 3,000/s for 1 s, then 600/s", Main::spikeArrivals),
+            new Load("900/s, B 4x slower from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
+                    List.of(new Fault("provider-b", Duration.ofSeconds(1), Duration.ofSeconds(2), 4, 0.005))),
+            new Load("900/s, C fails half its charges from 1 s to 2 s", e -> e * 900 / 1_000_000_000L,
+                    List.of(new Fault("provider-c", Duration.ofSeconds(1), Duration.ofSeconds(2), 1, 0.5))));
 
     // What one run measured
-    private record Metrics(double rejected, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double batchRejected) {}
 
     public static void main(String[] args) throws Exception {
         System.out.printf("Timeout %d ms, %d s per run, %.0f%% batch, %d runs each: median (min-max)%n",
@@ -118,7 +135,7 @@ public class Main {
 
         // Send the load, then close the providers to wait for any leftover work they were still doing after the caller gave up
         try {
-            routed = sendLoad(router, load);
+            routed = sendLoad(router, load, providers);
         } finally {
             providers.forEach(SimulatedProvider::close);
         }
@@ -132,8 +149,9 @@ public class Main {
     }
 
     // Send charges on the load's schedule for one run, letting the router pick each one's provider
-    private static List<Routed> sendLoad(Router router, Load load) throws Exception {
+    private static List<Routed> sendLoad(Router router, Load load, List<SimulatedProvider> providers) throws Exception {
         List<Future<Routed>> futures = new ArrayList<>();
+        Set<SimulatedProvider> degraded = new HashSet<>();
 
         // Use a virtual thread executor so that we can have many threads without using many OS threads
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -142,6 +160,7 @@ public class Main {
             for (long elapsed = 0; elapsed < RUN.toNanos(); elapsed = System.nanoTime() - start) {
 
                 // Catch up to the schedule, then check again in about a millisecond
+                applyFaults(load, providers, degraded, elapsed);
                 long due = load.arrivedBy().applyAsLong(elapsed);
                 while (futures.size() < due) {
                     Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
@@ -161,6 +180,20 @@ public class Main {
             routed.add(future.get());
         }
         return routed;
+    }
+
+    // Puts each provider in the condition its faults call for at this moment; `degraded` remembers who to put back to normal
+    private static void applyFaults(Load load, List<SimulatedProvider> providers, Set<SimulatedProvider> degraded, long elapsedNanos) {
+        for (SimulatedProvider provider : providers) {
+            Fault active = load.faults().stream()
+                    .filter(f -> f.provider().equals(provider.getId()) && f.activeAt(elapsedNanos))
+                    .findFirst().orElse(null);
+            if (active != null && degraded.add(provider)) {
+                provider.degrade(active.latencyFactor(), active.failureRate()); // the fault starts
+            } else if (active == null && degraded.remove(provider)) {
+                provider.recover();                                              // the fault ends
+            }
+        }
     }
 
     // 600/s for the first second, 3,000/s for the next, then 600/s again
@@ -193,6 +226,7 @@ public class Main {
         int total = routed.size();
         return new Metrics(
                 percent(counts.getOrDefault(ChargeOutcome.REJECTED, 0), total),
+                percent(counts.getOrDefault(ChargeOutcome.FAILED, 0), total),
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
                 hidden,
                 percentileMillis(answered, 0.99),
@@ -210,13 +244,13 @@ public class Main {
     // One table per load: a row per mode, each cell the median and the range over the repeats
     private static void printSummary(Load load, Map<Setup, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-31s %-20s %-18s %-20s %-16s %-20s %s%n",
-                "", "rejected", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected");
+        System.out.printf("  %-23s %-20s %-18s %-20s %-16s %-14s %-20s %s%n",
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "batch rejected");
 
         for (Setup setup : SETUPS) {
             List<Metrics> runs = results.get(setup);
-            System.out.printf("  %-31s %-20s %-18s %-20s %-16s %-20s %s%n", setup.label(),
-                    spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
+            System.out.printf("  %-23s %-20s %-18s %-20s %-16s %-14s %-20s %s%n", setup.label(),
+                    spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
                     spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
                     spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::batchRejected, "%.1f%%"));
         }
