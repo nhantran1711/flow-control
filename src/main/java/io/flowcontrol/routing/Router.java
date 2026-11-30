@@ -47,16 +47,16 @@ public interface Router {
 
     /** The routers to choose from in config, e.g. {@code flowcontrol.routing: smooth-weighted}. */
     enum Strategy {
-        ROUND_ROBIN, RANDOM, WEIGHTED_RANDOM, SMOOTH_WEIGHTED, LEAST_LOADED, POWER_OF_TWO;
+        ROUND_ROBIN, RANDOM, WEIGHTED_RANDOM, SMOOTH_WEIGHTED, LEAST_LOADED, POWER_OF_TWO, SCORED;
 
         // Load-aware routers compare requests held, so their weight must be how many a provider can hold, not its rate
         public boolean loadAware() {
-            return this == LEAST_LOADED || this == POWER_OF_TWO;
+            return this == LEAST_LOADED || this == POWER_OF_TWO || this == SCORED;
         }
     }
 
-    // Builds the router for a strategy; the ones that ignore weights just use the providers
-    static Router create(Strategy strategy, List<Weighted> providers) {
+    // Builds the router for a strategy; the ones that ignore weights just use the providers. The timeout scales latency in the score
+    static Router create(Strategy strategy, List<Weighted> providers, Duration timeout) {
         List<Provider> plain = providers.stream().map(Weighted::provider).toList();
         return switch (strategy) {
             case ROUND_ROBIN -> roundRobin(plain);
@@ -65,6 +65,7 @@ public interface Router {
             case SMOOTH_WEIGHTED -> smoothWeighted(providers);
             case LEAST_LOADED -> leastLoaded(providers);
             case POWER_OF_TWO -> powerOfTwo(providers);
+            case SCORED -> scored(providers, ScoreWeights.DEFAULT, timeout);
         };
     }
 

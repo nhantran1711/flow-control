@@ -49,13 +49,16 @@ public class FlowControlConfig {
     }
 
     /** One entry under `flowcontrol.providers`. */
-    public record ProviderSpec(String id, int capacityPerSecond, Duration meanLatency, double failureRate) {
+    public record ProviderSpec(String id, int capacityPerSecond, Duration meanLatency, double failureRate, double feePercent) {
 
         public ProviderSpec {
             Objects.requireNonNull(id, "provider id");
             Objects.requireNonNull(meanLatency, id + ".mean-latency");
             if (capacityPerSecond < 1)  { 
                 throw new IllegalArgumentException(id + ".capacity-per-second must be at least 1");
+            }
+            if (feePercent < 0) {
+                throw new IllegalArgumentException(id + ".fee-percent cannot be negative");
             }
         }
 
@@ -113,11 +116,12 @@ public class FlowControlConfig {
 
         // Build the weighted list in the same order as the settings, so the user can see which provider is which weight
         for (int i = 0; i < providers.all().size(); i++) {
-            weighted.add(new Router.Weighted(providers.all().get(i), settings.providers().get(i).weightFor(settings.routing(), settings.timeout())));
+            ProviderSpec spec = settings.providers().get(i);
+            weighted.add(new Router.Weighted(providers.all().get(i), spec.weightFor(settings.routing(), settings.timeout()), spec.feePercent()));
         }
 
         
         log.info("Routing: {}", settings.routing());
-        return Router.create(settings.routing(), weighted);
+        return Router.create(settings.routing(), weighted, settings.timeout());
     }
 }
