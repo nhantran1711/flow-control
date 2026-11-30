@@ -25,11 +25,16 @@ public interface Provider extends AutoCloseable {
     @Override
     void close();
 
-    /** A live snapshot of a provider's health, for routers: requests in flight, smoothed latency and error rate. */
-    record Stats(int inFlight, Duration latency, double errorRate, long samples) {
+    /** A live snapshot of a provider's health, for routers: requests in flight and waiting in our queue, smoothed latency and error rate. */
+    record Stats(int inFlight, int queued, boolean full, Duration latency, double errorRate, long samples) {
 
-        // Before anything is measured: nothing in flight, and no latency or error rate known yet
-        public static final Stats NONE = new Stats(0, Duration.ZERO, 0, 0);
+        // Before anything is measured: nothing in flight or queued, not full, and no latency or error rate known yet
+        public static final Stats NONE = new Stats(0, 0, false, Duration.ZERO, 0, 0);
+
+        // The same numbers as seen through a queue in front: its waiting requests are load too, and a full queue refuses
+        public Stats plusQueue(int waiting, boolean queueFull) {
+            return new Stats(inFlight, queued + waiting, full || queueFull, latency, errorRate, samples);
+        }
     }
 
     // What's been measured about this provider; NONE unless a MeasuredProvider is somewhere in the stack
@@ -98,10 +103,10 @@ public interface Provider extends AutoCloseable {
             return delegate.lookup(idempotencyKey);
         }
 
-        // The limit adds no measurements of its own; the numbers come from the provider underneath
+        // The numbers come from the provider underneath, plus whoever is waiting in this queue: they're load too
         @Override
         public Stats stats() {
-            return delegate.stats();
+            return delegate.stats().plusQueue(queue.queued(), queue.full());
         }
 
         @Override
