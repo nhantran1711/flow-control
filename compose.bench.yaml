@@ -1,0 +1,20 @@
+# Benchmark overrides: the scenario at 1/4 scale so one laptop has headroom (step 43); pair with Main --http scale=0.25
+# docker compose -f compose.yaml -f compose.bench.yaml up -d --wait && docker compose stop kafka
+x-quarter: &quarter # capacities and the global limit / 4; latencies, failure rates and timeouts unchanged
+  SPRING_APPLICATION_JSON: >-
+    {"flowcontrol":{"global-limit-per-second":250,"providers":[
+    {"id":"provider-a","capacity-per-second":125,"mean-latency":"80ms","failure-rate":0.001,"fee-percent":2.9},
+    {"id":"provider-b","capacity-per-second":75,"mean-latency":"120ms","failure-rate":0.005,"fee-percent":2.5},
+    {"id":"provider-c","capacity-per-second":50,"mean-latency":"50ms","failure-rate":0.0001,"fee-percent":3.1}]}}
+
+services:
+  simulator:
+    environment: *quarter
+  flowcontrol-1:
+    environment:
+      <<: *quarter
+      FLOWCONTROL_BATCHQUEUE: direct # batch charged at once, so every outcome is known when the run ends
+  flowcontrol-2:
+    environment:
+      <<: *quarter
+      FLOWCONTROL_BATCHQUEUE: direct
