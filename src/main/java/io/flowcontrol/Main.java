@@ -65,16 +65,18 @@ public class Main {
     // Circuit breakers: none, each deciding alone (step 25), or as one group that never opens them all (step 27b)
     private enum Breakers { NONE, ALONE, GROUP }
 
-    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, Breakers breakers, Retry retry, boolean reconcile, boolean controller) {}
+    private record Setup(String label, Router.Strategy routing, Shedding shedding, Duration statsAge, boolean spillover, Breakers breakers, Retry retry, boolean reconcile, boolean controller, boolean aimd) {}
 
     // Step 26's retries (up to 2, waiting 5-10 ms then 10-20 ms) without a budget worth the name, and with step 27's 10% budget
     private static final Retry RETRIES = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 100);
     private static final Retry BUDGETED = new Retry(2, Duration.ofMillis(10), Duration.ofMillis(50), 0.1);
 
-    // Week 4's full system, without and with the controller's local-vs-systemic detection (AIMD off, as in the server)
+    // The week 5 chain: week 1, week 4, + systemic mode (the server's default), + AIMD rates (step 32, off in the server)
     private static final List<Setup> SETUPS = List.of(
-            new Setup("week 4", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, false),
-            new Setup("+ systemic mode", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, true));
+            new Setup("week 1", Router.Strategy.ROUND_ROBIN, Shedding.NONE, Duration.ZERO, false, Breakers.NONE, Retry.NONE, false, false, false),
+            new Setup("week 4", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, false, false),
+            new Setup("+ systemic mode", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, true, false),
+            new Setup("+ AIMD rates", Router.Strategy.SCORED, Shedding.QUEUE, Duration.ZERO, true, Breakers.GROUP, BUDGETED, true, true, true));
 
     // A traffic pattern: how many charges should have arrived `elapsed` nanoseconds into the run
     private record Load(String name, LongUnaryOperator arrivedBy, List<Fault> faults) {
@@ -212,7 +214,7 @@ public class Main {
         }
 
         // The controller is ticking in the background; in systemic trouble it holds the breakers and pauses retries (AIMD off, as in the server)
-        Controller controller = new Controller(controlled, false, List.of(group::hold, service::pauseRetries));
+        Controller controller = new Controller(controlled, setup.aimd(), List.of(group::hold, service::pauseRetries));
         ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor();
 
         if (setup.controller()) {
