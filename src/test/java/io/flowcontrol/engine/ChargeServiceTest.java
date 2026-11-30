@@ -395,6 +395,18 @@ class ChargeServiceTest {
         assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(5), "waited 5-10 ms before retrying");
     }
 
+    // Paused by the controller (systemic trouble), a FAILED charge isn't retried even with retries configured
+    @Test
+    void pausedRetriesDontRetry() throws InterruptedException {
+        ChargeService retrying = new ChargeService(twoProviders, settings(1_000, 1_000, true, TWO_RETRIES));
+        
+        provider.answers(result(ChargeOutcome.FAILED, null));
+        retrying.pauseRetries(true);
+
+        assertEquals(ChargeOutcome.FAILED, retrying.charge(MERCHANT, KEY, AMOUNT).outcome());
+        assertEquals(0, second.charges);
+    }
+
     // With retries off (the default here), FAILED is the answer
     @Test
     void noRetryWhenSwitchedOff() throws InterruptedException {
