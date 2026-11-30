@@ -38,10 +38,21 @@ public interface Provider extends AutoCloseable {
 
         @Override
         public ChargeResult charge(String idempotencyKey, long amountCents, Duration timeout) throws InterruptedException {
-            if (!bucket.tryAcquire()) {
-                return new ChargeResult(ChargeOutcome.REJECTED, null, Duration.ZERO); // never sent, so safe to retry
+            long start = System.nanoTime();
+
+            // After this moment the charge couldn't finish before the caller gives up, so sending it would only make an UNKNOWN
+            long deadline = start + timeout.toNanos() - serviceTime.toNanos();
+            if (!queue.await(deadline)) {
+                return new ChargeResult(ChargeOutcome.REJECTED, null, since(start)); // never sent, so safe to retry
             }
-            return delegate.charge(idempotencyKey, amountCents, timeout);
+
+            // Only the time left is passed on, so the caller never waits longer than its timeout in total
+            ChargeResult answer = delegate.charge(idempotencyKey, amountCents, timeout.minusNanos(System.nanoTime() - start));
+            return new ChargeResult(answer.outcome(), answer.reference(), since(start)); // the caller's wait includes the line
+        }
+
+        private static Duration since(long startNanos) {
+            return Duration.ofNanos(System.nanoTime() - startNanos);
         }
 
         // Lookups aren't charges, so they never spend a token
