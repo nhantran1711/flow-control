@@ -204,9 +204,16 @@ class ControllerTest {
         @Override public ChargeResult charge(String key, long amountCents, Duration timeout) {
             return new ChargeResult(ChargeOutcome.APPROVED, "ref", Duration.ZERO);
         }
-        @Override public Optional<ChargeResult> lookup(String key) { return Optional.empty(); }
-        @Override public Stats stats() { return stats; }
-        @Override public Optional<TokenBucket> rateLimit() { return Optional.ofNullable(bucket); }
+        @Override public Optional<ChargeResult> lookup(String key) { 
+            return Optional.empty(); 
+        }
+        @Override public Stats stats() { 
+            return stats; 
+        }
+        @Override public Optional<TokenBucket> rateLimit() { 
+            return Optional.ofNullable(bucket); 
+        }
+        
         @Override public void close() {}
     }
 }
