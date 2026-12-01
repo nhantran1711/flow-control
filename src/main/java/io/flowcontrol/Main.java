@@ -384,6 +384,7 @@ public class Main {
     private static final HttpClient HTTP = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(1)).build();
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String SIMULATOR = "http://localhost:9090";
+    private static final Duration CHAOS_AT = Duration.ofSeconds(1);
 
     // e.g. Main --http target=http://localhost:8080 instances=http://localhost:8081,http://localhost:8082 label="2 instances" flaky
     private static void runHttp(String[] args) throws Exception {
@@ -391,30 +392,35 @@ public class Main {
         List<String> instances = List.of("http://localhost:8081");
         String label = "http";
         double scale = 1;
+        String kill = null;
         List<String> words = new ArrayList<>();
         for (String arg : args) {
             if (arg.startsWith("target=")) target = arg.substring(7);
             else if (arg.startsWith("instances=")) instances = List.of(arg.substring(10).split(","));
             else if (arg.startsWith("label=")) label = arg.substring(6);
-            else if (arg.startsWith("scale=")) scale = Double.parseDouble(arg.substring(6)); // with compose.bench.yaml: 0.25
+            else if (arg.startsWith("scale=")) scale = Double.parseDouble(arg.substring(6)); // with compose.bench.yaml: 0.5
+            else if (arg.startsWith("kill=")) kill = arg.substring(5); // a Compose service killed 1 s into each measured run (step 44c)
             else words.add(arg);
         }
         double factor = scale;
         List<Load> chosen = (words.isEmpty() ? LOADS : LOADS.stream().filter(l -> words.stream().anyMatch(w -> l.name().contains(w))).toList())
                 .stream().map(l -> new Load(l.name(), e -> (long) (l.arrivedBy().applyAsLong(e) * factor), l.faults())).toList();
-        System.out.printf("Arrival rates x %s. ", scale);
+        System.out.printf("Arrival rates x %s. %s", scale, kill == null ? "" : "Killing " + kill + " at " + CHAOS_AT.toMillis() + " ms of each run. ");
         System.out.printf("HTTP to %s (controllers %s), %d s per run, %.0f%% batch, %d runs each: median (min-max); still unknown = no HTTP answer at all%n",
                 target, instances, RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
 
         // A fresh JVM is slow and CPU-hungry until the JIT has compiled the hot paths: ~30 s of the healthy load first (measured, step 43)
         Load warmUp = new Load("warm-up", e -> (long) (e * 900 * factor / 1_000_000_000L));
-        for (int i = 0; i < 8; i++) {
-            httpRun(target, instances, warmUp);
-        }
+        warmUp(target, instances, warmUp);
         for (Load load : chosen) {
             List<Metrics> runs = new ArrayList<>();
             for (int run = 0; run < REPEATS; run++) {
-                runs.add(httpRun(target, instances, load));
+                runs.add(httpRun(target, instances, load, kill));
+                if (kill != null) {
+                    docker("start", kill); // back for the next run, and warmed up again if it was a JVM
+                    awaitHealthy(instances);
+                    warmUp(target, instances, warmUp);
+                }
                 System.err.print(".");
             }
             System.err.println();
@@ -422,8 +428,14 @@ public class Main {
         }
     }
 
+    private static void warmUp(String target, List<String> instances, Load warmUp) throws Exception {
+        for (int i = 0; i < 8; i++) {
+            httpRun(target, instances, warmUp, null);
+        }
+    }
+
     // One run over HTTP: open-loop arrivals as in-process, faults via the simulator, the truth from its ledger, mode switches from /controller
-    private static Metrics httpRun(String target, List<String> instances, Load load) throws Exception {
+    private static Metrics httpRun(String target, List<String> instances, Load load, String kill) throws Exception {
         long approvedBefore = ledgerApproved();
         long doublesBefore = getJson(SIMULATOR + "/sim/double-charges").asLong();
         Map<String, Long> tickBefore = new HashMap<>();
@@ -433,10 +445,17 @@ public class Main {
 
         List<Future<Routed>> futures = new ArrayList<>();
         Map<String, Fault> current = new HashMap<>();
+        boolean killed = false;
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
             long start = System.nanoTime();
             for (long elapsed = 0; elapsed < RUN.toNanos(); elapsed = System.nanoTime() - start) {
                 applyHttpFaults(load, current, elapsed);
+
+                // Kill one of the instances 1 s into the run, to see how the others handle it; the simulator's ledger will show if any charges were lost
+                if (kill != null && !killed && elapsed >= CHAOS_AT.toNanos()) {
+                    killed = true;
+                    executor.submit(() -> { docker("kill", kill); return null; }); // on its own thread, so arrivals keep their schedule
+                }
                 long due = load.arrivedBy().applyAsLong(elapsed);
                 while (futures.size() < due) {
                     Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
@@ -463,7 +482,13 @@ public class Main {
         long switches = 0;
         long onAtMs = -1;
         for (String instance : instances) {
-            for (JsonNode decision : getJson(instance + "/controller").path("decisions")) {
+            JsonNode controller;
+            try {
+                controller = getJson(instance + "/controller");
+            } catch (IllegalStateException e) {
+                continue; // killed in this run: its decisions died with it
+            }
+            for (JsonNode decision : controller.path("decisions")) {
                 long tick = decision.path("tick").asLong() - tickBefore.get(instance);
                 if (tick > 0 && decision.path("change").asString().startsWith("systemic mode")) {
                     switches++;
@@ -486,6 +511,11 @@ public class Main {
         long start = System.nanoTime();
         try {
             HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            
+            // The server's own error page is HTML, not JSON, so the client can't know what happened
+            if (!response.headers().firstValue("Content-Type").orElse("").contains("json")) {
+                return null; // nginx's own error page (instance down): FlowControl never answered, so the outcome is unknown to the client
+            }
             ChargeOutcome outcome = switch (response.statusCode()) {
                 case 201 -> ChargeOutcome.APPROVED;
                 case 402 -> ChargeOutcome.DECLINED;
@@ -523,6 +553,53 @@ public class Main {
             approved += getJson(SIMULATOR + "/sim/" + spec.id() + "/ledger").path("APPROVED").asLong();
         }
         return approved;
+    }
+
+    // kill (SIGKILL: no graceful shutdown) or start one Compose service's container, run from the repo (step 44c)
+    private static void docker(String action, String service) throws InterruptedException {
+        // plain `docker start` on the container: `docker compose start` would also start its dependencies (Kafka)
+        String container = run("docker", "compose", "ps", "-aq", service).strip();
+        
+        run("docker", action, container);
+    }
+
+    private static String run(String... command) throws InterruptedException {
+        try {
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes());
+            
+            // The command failed, or it didn't print anything (e.g. `docker compose ps` on a service that doesn't exist)
+            if (process.waitFor() != 0 || output.isBlank()) {
+                throw new IllegalStateException(String.join(" ", command) + " failed: " + output);
+            }
+            return output;
+        } catch (IOException e) {
+            throw new IllegalStateException("couldn't run docker", e);
+        }
+    }
+
+    // Waits until every instance's health is UP again (it includes Redis), at most 60 s
+    private static void awaitHealthy(List<String> instances) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+        
+        // The server's /actuator/health endpoint is UP only when the Redis connection is working, so the server can accept charges
+        for (String instance : instances) {
+            HttpRequest health = HttpRequest.newBuilder(URI.create(instance + "/actuator/health")).timeout(Duration.ofSeconds(1)).GET().build();
+            while (true) {
+                try {
+                    if (HTTP.send(health, HttpResponse.BodyHandlers.discarding()).statusCode() == 200) {
+                        break;
+                    }
+                } catch (IOException e) {
+                    // not listening yet
+                }
+
+                if (System.nanoTime() > deadline) { 
+                    throw new IllegalStateException(instance + " not healthy 60 s after the restart");
+                }
+                Thread.sleep(200);
+            }
+        }
     }
 
     private static JsonNode getJson(String url) throws InterruptedException {
