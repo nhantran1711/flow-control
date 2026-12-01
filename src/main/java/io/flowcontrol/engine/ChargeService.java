@@ -118,7 +118,7 @@ public class ChargeService {
         }
 
         // 3. Check the rate limits: if either is full, free the key and return THROTTLED
-        if (!admission.tryAcquire(merchant)) {
+        if (!admission.tryAcquire(merchant, priority)) {
             attempts.remove(id, sent);
             return new Charge(ChargeOutcome.THROTTLED, null, null, Duration.ZERO, false);
         }

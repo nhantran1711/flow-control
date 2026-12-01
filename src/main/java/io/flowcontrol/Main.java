@@ -63,7 +63,8 @@ public class Main {
     private static final int REPEATS = 3;
 
     // One charge's result, which provider it was sent to, and how urgent it was
-    private record Routed(String providerId, Priority priority, ChargeResult result) {}
+    // overhead: the caller's wait minus the provider time the server reports (HTTP, admission, store hops; step 44d2)
+    private record Routed(String providerId, Priority priority, ChargeResult result, Duration overhead) {}
 
     // What happens to traffic over a provider's capacity: none (week 1), reject at 100% (step 11) or 90%, or week 2's queue + priority
     private enum Shedding { NONE, REJECT, REJECT_90, QUEUE }
@@ -159,7 +160,7 @@ public class Main {
     }
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double doubleCharges, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double doubleCharges, double admittedPerSecond, double overheadAvg, double overheadP99, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
 
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("--http")) {
@@ -278,7 +279,7 @@ public class Main {
                     // The service picks on the charge's own thread, just before charging, as the server does
                     futures.add(executor.submit(() -> {
                         Charge charge = service.charge("bench", UUID.randomUUID().toString(), 1_000, priority); // a new payment, $10.00
-                        return new Routed(charge.provider(), priority, new ChargeResult(charge.outcome(), charge.reference(), charge.latency()));
+                        return new Routed(charge.provider(), priority, new ChargeResult(charge.outcome(), charge.reference(), charge.latency()), Duration.ZERO); // in-process: no HTTP, no shared store
                     }));
                 }
                 Thread.sleep(1);
@@ -318,6 +319,7 @@ public class Main {
     private static Metrics measure(long ledgerApproved, long doubleCharges, List<Routed> routed, int stillUnknown, long switches, long onAtMs) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
+        List<Duration> overheads = new ArrayList<>();
 
         for (Routed r : routed) {
             ChargeOutcome outcome = r.result().outcome();
@@ -326,9 +328,11 @@ public class Main {
             // Only charges answered in time have a meaningful latency; rejected, throttled and UNKNOWN ones don't
             if (outcome != ChargeOutcome.REJECTED && outcome != ChargeOutcome.THROTTLED && outcome != ChargeOutcome.UNKNOWN) {
                 answered.add(r.result().latency());
+                overheads.add(r.overhead());
             }
         }
         answered.sort(null);
+        overheads.sort(null);
 
         // Approvals in the providers' books that the caller never heard about
         long hidden = ledgerApproved - counts.getOrDefault(ChargeOutcome.APPROVED, 0);
@@ -340,6 +344,9 @@ public class Main {
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
                 hidden,
                 doubleCharges, // keys the providers approved more than once (must be 0)
+                (total - counts.getOrDefault(ChargeOutcome.THROTTLED, 0)) / (double) RUN.toSeconds(), // past the global and merchant limits (only they answer 429; step 44d)
+                overheads.stream().mapToLong(Duration::toNanos).average().orElse(0) / 1e6,
+                percentileMillis(overheads, 0.99),
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
                 stillUnknown, // UNKNOWNs nobody has settled: without the reconciler, all of them until a client asks
@@ -356,14 +363,14 @@ public class Main {
     // One table per load: a row per mode, each cell the median and the range over the repeats
     private static void printSummary(Load load, Map<String, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-14s %-20s %-14s %-12s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "double charges", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
+        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-16s %-20s %-16s %-14s %-20s %-14s %-12s %s%n",
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "double charges", "admitted/s", "overhead avg", "overhead P99", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
 
         for (Map.Entry<String, List<Metrics>> row : results.entrySet()) {
             List<Metrics> runs = row.getValue();
-            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-14s %-20s %-14s %-12s %s%n", row.getKey(),
+            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-16s %-20s %-16s %-14s %-20s %-14s %-12s %s%n", row.getKey(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
-                    spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::doubleCharges, "%.0f"), spread(runs, Metrics::p99, "%.0f"),
+                    spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::doubleCharges, "%.0f"), spread(runs, Metrics::admittedPerSecond, "%.0f"), spread(runs, Metrics::overheadAvg, "%.2f"), spread(runs, Metrics::overheadP99, "%.0f"), spread(runs, Metrics::p99, "%.0f"),
                     spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::modeSwitches, "%.0f"), spread(runs, Metrics::onAtMs, "%.0f"));
         }
     }
@@ -565,7 +572,9 @@ public class Main {
                 default -> ChargeOutcome.REJECTED; // 503: refused for capacity, nothing charged
             };
             JsonNode body = JSON.readTree(response.body());
-            Routed routed = new Routed(body.path("provider").asString(null), priority, new ChargeResult(outcome, null, Duration.ofNanos(System.nanoTime() - start)));
+            Duration took = Duration.ofNanos(System.nanoTime() - start);
+            Duration overhead = took.minusMillis(body.path("latencyMs").asLong(0));
+            Routed routed = new Routed(body.path("provider").asString(null), priority, new ChargeResult(outcome, null, took), overhead);
             boolean storeDown = response.statusCode() == 503 && body.path("detail").asString("").contains("idempotency store unavailable");
             return new Sent(merchant, key, priority, routed, storeDown); // 503 for the store means "retry with the same key"; for capacity, nothing was charged
         } catch (IOException e) {
