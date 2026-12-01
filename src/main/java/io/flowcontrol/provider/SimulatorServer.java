@@ -43,10 +43,10 @@ public class SimulatorServer {
 
     public record ChargeRequest(long amountCents) {}
 
-    /** POST charges, GET lookups (key in the Idempotency-Key header, as keys may contain '/'), PUT/DELETE condition for faults. */
+    /** Under /sim/{provider}: POST charges, GET lookups (key in the Idempotency-Key header, as keys may contain '/'), PUT/DELETE condition for faults. */
     @RestController
     @Profile("simulator")
-    @RequestMapping("/sim/{provider}")
+    @RequestMapping("/sim")
     static class Api implements AutoCloseable {
 
         // The server waits this long at most; the real timeout is the caller's, who stops listening and calls it UNKNOWN
@@ -60,18 +60,18 @@ public class SimulatorServer {
             }
         }
 
-        @PostMapping("/charges")
+        @PostMapping("/{provider}/charges")
         Answer charge(@PathVariable("provider") String id, @RequestHeader("Idempotency-Key") String key, @RequestBody ChargeRequest request) throws InterruptedException {
             return Answer.of(provider(id).charge(key, request.amountCents(), SERVER_WAIT));
         }
 
-        @GetMapping("/charges")
+        @GetMapping("/{provider}/charges")
         ResponseEntity<Answer> lookup(@PathVariable("provider") String id, @RequestHeader("Idempotency-Key") String key) {
             return provider(id).lookup(key).map(Answer::of).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
         }
 
         // The provider's own books: finished charges by outcome, so a benchmark can count what was really charged
-        @GetMapping("/ledger")
+        @GetMapping("/{provider}/ledger")
         Map<ChargeOutcome, Long> ledger(@PathVariable("provider") String id) {
             Map<ChargeOutcome, Long> counts = new EnumMap<>(ChargeOutcome.class);
             for (ChargeOutcome outcome : ChargeOutcome.values()) {
@@ -80,13 +80,19 @@ public class SimulatorServer {
             return counts;
         }
 
-        @PutMapping("/condition")
+        // Across all providers: keys approved more than once, counted beyond the first (must stay 0; step 44)
+        @GetMapping("/double-charges")
+        long doubleCharges() {
+            return SimulatedProvider.doubleCharges(providers.values());
+        }
+
+        @PutMapping("/{provider}/condition")
         SimulatedProvider.Condition degrade(@PathVariable("provider") String id, @RequestBody SimulatedProvider.Condition condition) {
             provider(id).degrade(condition.latencyFactor(), condition.failureRate());
             return provider(id).condition();
         }
 
-        @DeleteMapping("/condition")
+        @DeleteMapping("/{provider}/condition")
         SimulatedProvider.Condition recover(@PathVariable("provider") String id) {
             provider(id).recover();
             return provider(id).condition();
