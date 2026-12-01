@@ -47,8 +47,13 @@ public class TokenBucket {
 
     // Spends one token if there is one; never waits, so a refused caller can be turned away at once
     public synchronized boolean tryAcquire() {
+        return tryAcquire(0);
+    }
+
+    // Spends one token if there is one, but reserves some for later: a caller that wants to spend 1 + reserve tokens will be refused if the bucket has less than that
+    public synchronized boolean tryAcquire(double reserve) {
         refill();
-        if (tokens < 1) {
+        if (tokens < 1 + reserve) {
             return false;
         }
         tokens -= 1;
@@ -70,6 +75,10 @@ public class TokenBucket {
         refill();
         this.ratePerSecond = ratePerSecond;
         this.tokensPerNano = ratePerSecond / 1e9;
+    }
+
+    public int burst() {
+        return burst;
     }
 
     public synchronized double ratePerSecond() {
