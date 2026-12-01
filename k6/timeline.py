@@ -5,6 +5,7 @@ Reads k6's JSON output (one data point per line, gzipped or not) and keeps the m
 """
 import gzip
 import json
+import os
 import sys
 from collections import defaultdict
 from datetime import datetime
@@ -57,6 +58,14 @@ def main(path, every):
         m["checkout"] += w["checkout"]
         m["latency"] += w["latency"]
 
+    # Read any events from a corresponding .events file (if it exists) and store them in a dictionary keyed by the start time of each window
+    events = defaultdict(list)
+    log = path.split(".json")[0] + ".events"
+    
+    if os.path.exists(log):
+        for e in json.load(open(log)):
+            events[int((e["time"] - int(start)) // every) * every].append(f"{e['event']} @{e['time'] - start:.0f}s")
+
     # Print the header for the output table, then iterate over the merged windows in order and print the statistics for each window, including the number of requests sent, the percentage of rejected and unknown outcomes, the number of no-answer outcomes, the percentage of checkout rejections, and the 99th percentile latency
     print(f"{'from s':>6} {'sent/s':>7} {'rejected':>9} {'UNKNOWN':>8} {'no answer':>9} {'checkout rej':>12} {'P99 ms':>7}")
     
@@ -77,7 +86,8 @@ def main(path, every):
         checkout = 100 * sum(m["checkout"]) / max(1, len(m["checkout"]))
         
         print(f"{at:>6} {sent / every:>7.0f} {pct(m['outcomes']['rejected'] + m['outcomes']['throttled']):>9} "
-              f"{pct(m['outcomes']['unknown']):>8} {m['outcomes']['no_answer']:>9} {checkout:>11.1f}% {p99:>7.0f}")
+              f"{pct(m['outcomes']['unknown']):>8} {m['outcomes']['no_answer']:>9} {checkout:>11.1f}% {p99:>7.0f}"
+              + ("  <- " + ", ".join(events[at]) if events[at] else ""))
 
 
 if __name__ == "__main__":
