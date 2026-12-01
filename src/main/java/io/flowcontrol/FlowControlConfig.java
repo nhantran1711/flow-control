@@ -269,7 +269,7 @@ public class FlowControlConfig {
                 List.of(providers.breakers()::hold, chargeService::pauseRetries));
     }
 
-    // What the control loop sees, as gauges read at each scrape (step 51): per provider from the latest tick, then the instance as a whole
+    // The gauges are registered in the registry, so they can be scraped by Prometheus or read by Micrometer. Each gauge reads the latest tick from the controller, so it shows the current state of the system.
     @Bean
     MeterBinder flowControlGauges(Providers providers, Controller controller, ChargeService chargeService, ObjectProvider<Membership> membership) {
         return registry -> {

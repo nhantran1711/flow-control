@@ -36,6 +36,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Metrics in Prometheus's text format at /actuator/prometheus, for Prometheus to scrape (step 51). -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <!-- Redis client (Lettuce) and StringRedisTemplate: idempotency records shared by every instance (step 39). -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
