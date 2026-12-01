@@ -1,6 +1,8 @@
 package io.flowcontrol.provider;
 
 import java.time.Duration;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -144,6 +146,21 @@ public class SimulatedProvider implements Provider {
                 .filter(call -> call.state() == Future.State.SUCCESS)
                 .filter(call -> call.resultNow().outcome() == outcome)
                 .count();
+    }
+
+    // Charges taken twice: every approval of a key beyond its first, across these providers (must be 0; step 44)
+    public static long doubleCharges(Collection<SimulatedProvider> providers) {
+        Map<String, Integer> approvals = new HashMap<>();
+
+        // Count how many times each key was approved across all providers
+        for (SimulatedProvider provider : providers) {
+            provider.calls.forEach((key, call) -> {
+                if (call.state() == Future.State.SUCCESS && call.resultNow().outcome() == ChargeOutcome.APPROVED) {
+                    approvals.merge(key, 1, Integer::sum);
+                }
+            });
+        }
+        return approvals.values().stream().mapToLong(n -> n - 1).sum();
     }
 
     // Waits for any work still in progress (including calls the caller gave up on), then shuts down
