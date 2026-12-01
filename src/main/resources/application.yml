@@ -70,6 +70,14 @@ flowcontrol:
       fee-percent: 3.1
 
 management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus # /actuator/prometheus: every metric, for Prometheus to scrape (step 51)
+  metrics:
+    distribution:
+      slo: # histogram buckets for charge latency, chosen around the SLO (300 ms): a P99 can only be computed from buckets
+        flowcontrol.charges: 50ms,100ms,150ms,200ms,250ms,300ms,400ms,500ms,1s,2s
   health:
     redis:
       enabled: false # on only where Redis is used (compose.yaml), so a server without Redis still reports UP
