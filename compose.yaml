@@ -43,14 +43,14 @@ services:
     build: .
     image: flowcontrol:dev
     environment:
-      FLOWCONTROL_SIMULATORURL: http://simulator:9090 # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
+      FLOWCONTROL_SIMULATORURL: ${SIMULATOR_URL:-http://simulator:9090} # flowcontrol.simulator-url; "simulator" is the service's name on Compose's network
       FLOWCONTROL_MERCHANTLIMITPERSECOND: ${MERCHANT_LIMIT:-200} # MERCHANT_LIMIT=5 docker compose up ... to make the limit visible in a demo
       FLOWCONTROL_IDEMPOTENCYSTORE: ${IDEMPOTENCY_STORE:-redis} # idempotency records shared by both instances (step 39); IDEMPOTENCY_STORE=memory to compare (1 instance only)
       FLOWCONTROL_LIMITSTORE: ${LIMIT_STORE:-redis} # global and merchant limits shared (step 41); LIMIT_STORE=local to compare
       FLOWCONTROL_INSTANCES: ${INSTANCES:-2} # each instance feeds every provider 1/N of its rate
       FLOWCONTROL_BATCHQUEUE: ${BATCH_QUEUE:-kafka} # batch charges queued in Kafka and charged by both instances (step 42); direct for benchmarks
       SPRING_KAFKA_BOOTSTRAPSERVERS: kafka:9092
-      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_HOST: ${REDIS_HOST:-redis} # toxiproxy (with SIMULATOR_URL=http://toxiproxy:9090) for network faults (step 48)
       MANAGEMENT_HEALTH_REDIS_ENABLED: "true" # not healthy without its store
     ports: ["8081:8080"] # each instance also reachable on its own, to send one key to both
     healthcheck:
@@ -64,6 +64,9 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      toxiproxy:
+        condition: service_started
+        required: false # only with --profile chaos
 
   flowcontrol-2:
     <<: *flowcontrol
@@ -78,6 +81,13 @@ services:
     image: grafana/k6:2.4.0
     profiles: [bench]
     volumes: ["./k6:/scripts:ro", "./target/k6:/results"] # results (--out json=/results/...) land in target/, which git ignores
+
+  toxiproxy: 
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/proxies.json"]
+    configs: [{ source: proxies, target: /proxies.json }]
+    ports: ["8474:8474"]
+    profiles: [chaos]
 
   nginx:
     image: nginx:1.29-alpine
@@ -94,3 +104,9 @@ services:
 
 volumes:
   redis-data: # survives docker compose down (but not down -v)
+
+configs:
+  proxies: # toxiproxy listens on the real services' ports and forwards to them; toxics (latency, cut connections) are added through its API
+    content: |
+      [{"name": "redis", "listen": "0.0.0.0:6379", "upstream": "redis:6379", "enabled": true},
+       {"name": "simulator", "listen": "0.0.0.0:9090", "upstream": "simulator:9090", "enabled": true}]
