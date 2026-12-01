@@ -48,6 +48,18 @@ const counts = Object.fromEntries(['approved', 'declined', 'failed', 'unknown', 
 const approvedAll = new Counter('approved_incl_warmup'); // the ledger is read around the whole test, warm-up included
 const checkoutRejected = new Rate('checkout_rejected');
 const answeredMs = new Trend('answered_ms', true); // only answers with a real latency: approved, declined, failed
+const attempts = new Counter('attempts'); // HTTP requests, retries included: attempts / charges is the amplification
+
+// The retry strategy is determined by the RETRY environment variable. If RETRY is set to 'none', no retries will be attempted. If it is set to 'naive', retries will be attempted immediately without any delay. Otherwise, the pause function calculates a delay based on the Retry-After header or an exponential backoff strategy with some randomness.
+const TRIES = 5;
+const pause = (attempt, res) => {
+  if (RETRY === 'naive') {
+    return 0;
+  }
+  const retryAfter = Number(res.headers['Retry-After'] || 0);
+  
+  return retryAfter > 0 ? retryAfter * (1 + Math.random()) : Math.random() * Math.min(2, 0.1 * 2 ** attempt);
+};
 
 const scenario = (startTime, duration) => ({
   
@@ -85,18 +97,27 @@ export default function (data) {
   const batch = Math.random() < 0.5;
   const n = exec.scenario.iterationInTest;
   
-  const res = http.post(`${TARGET}/charges`, '{"amountCents":1000}', {
-    timeout: '2s',
-    headers: {
-      'Content-Type': 'application/json', 'Merchant-Id': `k6-${n % 1000}`,
-      'Idempotency-Key': `${data.run}-${exec.scenario.name}-${n}`, 'Payment-Priority': batch ? 'batch' : 'interactive',
-    },
-  });
-  
-  // nginx's own error page (instance down) or no response at all: FlowControl never answered
-  const json = (res.headers['Content-Type'] || '').includes('json');
-  const outcome = !json ? 'no_answer' : (STATUS[res.status] || 'rejected');
-  
+  const began = Date.now();
+  let outcome, res;
+
+  // One charge, tried up to TRIES times with the same key (step 49), so a retry can never charge twice
+  for (let attempt = 0; attempt < (RETRY === 'none' ? 1 : TRIES); attempt++) {
+    if (attempt > 0) sleep(pause(attempt, res));
+    res = http.post(`${TARGET}/charges`, '{"amountCents":1000}', {
+      timeout: '2s',
+      headers: {
+        'Content-Type': 'application/json', 'Merchant-Id': `k6-${n % 1000}`,
+        'Idempotency-Key': `${data.run}-${exec.scenario.name}-${n}`, 'Payment-Priority': batch ? 'batch' : 'interactive',
+      },
+    });
+    if (measured) attempts.add(1);
+
+    // nginx's own error page (instance down) or no response at all: FlowControl never answered
+    const json = (res.headers['Content-Type'] || '').includes('json');
+    outcome = !json ? 'no_answer' : (STATUS[res.status] || 'rejected');
+    if (!['rejected', 'throttled', 'no_answer'].includes(outcome)) break; // nothing was charged only for these: worth another try
+  }
+
   // The outcome is recorded in the appropriate counter, and if it's an approved charge, it's also recorded in the approvedAll counter. If the request was not measured, the function returns early. If it was measured, the outcome is recorded in the counts object, and if it was not a batch request, the checkoutRejected rate is updated based on whether the outcome was rejected or throttled. Finally, if the outcome was one of approved, declined, or failed, the latency of the response is recorded in the answeredMs trend.
   if (outcome === 'approved') {
     approvedAll.add(1);
@@ -110,7 +131,7 @@ export default function (data) {
     checkoutRejected.add(outcome === 'rejected' || outcome === 'throttled');
   }
   if (['approved', 'declined', 'failed'].includes(outcome)) {
-    answeredMs.add(res.timings.duration);
+    answeredMs.add(Date.now() - began); // what the customer waited, retries included
   }
 }
 
@@ -156,6 +177,7 @@ export function handleSummary(data) {
     `k6 ${SHAPE} (RATE ${RATE}/s, peak ${PEAK.toFixed(0)}/s) for ${seconds} s: sent ${answered + n('no_answer')} (${((answered + n('no_answer')) / seconds).toFixed(0)}/s), dropped iterations ${n('dropped_iterations')}`,
     `rejected ${pct(n('rejected') + n('throttled'))}  failed ${pct(n('failed'))}  UNKNOWN ${pct(n('unknown'))}  no answer ${n('no_answer')}`,
     `hidden charges ${hidden} (whole test)  double charges ${doubles}  admitted/s ${((answered - n('throttled')) / seconds).toFixed(0)}`,
+    `retry ${RETRY}: attempts ${n('attempts')} (${(n('attempts') / seconds).toFixed(0)}/s), ${(n('attempts') / Math.max(1, answered + n('no_answer'))).toFixed(2)} per charge`,
     `answered P50 ${(t.med || 0).toFixed(0)} ms  P99 ${(t['p(99)'] || 0).toFixed(0)} ms  checkout rejected ${m.checkout_rejected ? (100 * m.checkout_rejected.values.rate).toFixed(1) : 0}%`,
   ].join('\n  ');
   

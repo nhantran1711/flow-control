@@ -31,14 +31,14 @@ def main(path, every):
 
     # Read the points from the k6 output and bucket them into windows of size `every` seconds, keeping track of outcomes, checkout rejections, and latencies
     for metric, t, value in points(path):
-        if metric not in OUTCOMES and metric not in ("checkout_rejected", "answered_ms"):
+        if metric not in OUTCOMES and metric not in ("checkout_rejected", "answered_ms", "attempts"):
             continue
 
         start = t if start is None else min(start, t)
         w = windows[int(t)]  # bucketed by whole second first; start isn't known until the first measured point
         
         # Add the value to the appropriate list or counter in the window, depending on the metric type
-        if metric in OUTCOMES:
+        if metric in OUTCOMES or metric == "attempts":  # attempts: HTTP requests, retries included (step 49)
             w["outcomes"][metric] += int(value)
         elif metric == "checkout_rejected":
             w["checkout"].append(value)
@@ -67,13 +67,13 @@ def main(path, every):
             events[int((e["time"] - int(start)) // every) * every].append(f"{e['event']} @{e['time'] - start:.0f}s")
 
     # Print the header for the output table, then iterate over the merged windows in order and print the statistics for each window, including the number of requests sent, the percentage of rejected and unknown outcomes, the number of no-answer outcomes, the percentage of checkout rejections, and the 99th percentile latency
-    print(f"{'from s':>6} {'sent/s':>7} {'rejected':>9} {'UNKNOWN':>8} {'no answer':>9} {'checkout rej':>12} {'P99 ms':>7}")
+    print(f"{'from s':>6} {'sent/s':>7} {'tries/s':>7} {'rejected':>9} {'UNKNOWN':>8} {'no answer':>9} {'checkout rej':>12} {'P99 ms':>7}")
     
     # Iterate over the merged windows in order and print the statistics for each window
     for at in sorted(merged):
         m = merged[at]
         
-        sent = sum(m["outcomes"].values())
+        sent = sum(m["outcomes"][o] for o in OUTCOMES)
 
         answered = sent - m["outcomes"]["no_answer"]
 
@@ -85,7 +85,7 @@ def main(path, every):
         
         checkout = 100 * sum(m["checkout"]) / max(1, len(m["checkout"]))
         
-        print(f"{at:>6} {sent / every:>7.0f} {pct(m['outcomes']['rejected'] + m['outcomes']['throttled']):>9} "
+        print(f"{at:>6} {sent / every:>7.0f} {m['outcomes']['attempts'] / every:>7.0f} {pct(m['outcomes']['rejected'] + m['outcomes']['throttled']):>9} "
               f"{pct(m['outcomes']['unknown']):>8} {m['outcomes']['no_answer']:>9} {checkout:>11.1f}% {p99:>7.0f}"
               + ("  <- " + ", ".join(events[at]) if events[at] else ""))
 
