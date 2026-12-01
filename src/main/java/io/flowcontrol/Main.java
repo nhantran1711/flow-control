@@ -385,6 +385,8 @@ public class Main {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final String SIMULATOR = "http://localhost:9090";
     private static final Duration CHAOS_AT = Duration.ofSeconds(1);
+    private static final Duration SETTLE_WITHIN = Duration.ofSeconds(15); // how long a client keeps asking with the same key (step 44c2)
+    private static final Duration ASK_EVERY = Duration.ofMillis(500);
 
     // e.g. Main --http target=http://localhost:8080 instances=http://localhost:8081,http://localhost:8082 label="2 instances" flaky
     private static void runHttp(String[] args) throws Exception {
@@ -406,8 +408,8 @@ public class Main {
         List<Load> chosen = (words.isEmpty() ? LOADS : LOADS.stream().filter(l -> words.stream().anyMatch(w -> l.name().contains(w))).toList())
                 .stream().map(l -> new Load(l.name(), e -> (long) (l.arrivedBy().applyAsLong(e) * factor), l.faults())).toList();
         System.out.printf("Arrival rates x %s. %s", scale, kill == null ? "" : "Killing " + kill + " at " + CHAOS_AT.toMillis() + " ms of each run. ");
-        System.out.printf("HTTP to %s (controllers %s), %d s per run, %.0f%% batch, %d runs each: median (min-max); still unknown = no HTTP answer at all%n",
-                target, instances, RUN.toSeconds(), BATCH_SHARE * 100, REPEATS);
+        System.out.printf("HTTP to %s (controllers %s), %d s per run, %.0f%% batch, %d runs each: median (min-max); still unknown = no final answer after %d s of client retries with the same key%n",
+                target, instances, RUN.toSeconds(), BATCH_SHARE * 100, REPEATS, SETTLE_WITHIN.toSeconds());
 
         // A fresh JVM is slow and CPU-hungry until the JIT has compiled the hot paths: ~30 s of the healthy load first (measured, step 43)
         Load warmUp = new Load("warm-up", e -> (long) (e * 900 * factor / 1_000_000_000L));
@@ -417,9 +419,7 @@ public class Main {
             for (int run = 0; run < REPEATS; run++) {
                 runs.add(httpRun(target, instances, load, kill));
                 if (kill != null) {
-                    docker("start", kill); // back for the next run, and warmed up again if it was a JVM
-                    awaitHealthy(instances);
-                    warmUp(target, instances, warmUp);
+                    warmUp(target, instances, warmUp); // a restarted JVM is cold again
                 }
                 System.err.print(".");
             }
@@ -443,7 +443,7 @@ public class Main {
             tickBefore.put(instance, getJson(instance + "/controller").path("latest").path("tick").asLong());
         }
 
-        List<Future<Routed>> futures = new ArrayList<>();
+        List<Future<Sent>> futures = new ArrayList<>();
         Map<String, Fault> current = new HashMap<>();
         boolean killed = false;
         try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -460,7 +460,7 @@ public class Main {
                 while (futures.size() < due) {
                     Priority priority = ThreadLocalRandom.current().nextDouble() < BATCH_SHARE ? Priority.BATCH : Priority.INTERACTIVE;
                     String merchant = "bench-" + futures.size() % 1000; // many merchants, so the 200/s merchant limit stays out of the way
-                    futures.add(executor.submit(() -> httpCharge(target, merchant, priority)));
+                    futures.add(executor.submit(() -> httpCharge(target, merchant, UUID.randomUUID().toString(), priority)));
                 }
                 Thread.sleep(1);
             }
@@ -470,13 +470,23 @@ public class Main {
             }
         }
         Thread.sleep(1000); // charges the callers gave up on are still finishing at the simulator
+        if (killed) {
+            docker("start", kill); // back before the clients ask again
+            awaitHealthy(instances);
+        }
 
         List<Routed> routed = new ArrayList<>();
-        int noAnswer = 0;
-        for (Future<Routed> future : futures) {
-            Routed r = future.get();
-            if (r == null) noAnswer++;
-            else routed.add(r);
+        List<Sent> askAgain = new ArrayList<>();
+        for (Future<Sent> future : futures) {
+            Sent sent = future.get();
+            if (sent.routed() != null) routed.add(sent.routed()); // the first answer, as the client saw it
+            if (sent.askAgain()) askAgain.add(sent);
+        }
+        Map<ChargeOutcome, Long> settled = settle(target, askAgain);
+        long approvedOnRetry = settled.getOrDefault(ChargeOutcome.APPROVED, 0L);
+        long unsettled = settled.getOrDefault(ChargeOutcome.UNKNOWN, 0L);
+        if (!askAgain.isEmpty()) {
+            System.err.printf("[asked again with the same key: %d; final answers %s]%n", askAgain.size(), settled);
         }
 
         long switches = 0;
@@ -498,14 +508,44 @@ public class Main {
                 }
             }
         }
-        return measure(ledgerApproved() - approvedBefore, getJson(SIMULATOR + "/sim/double-charges").asLong() - doublesBefore, routed, noAnswer, switches, onAtMs);
+        // Approvals the client learned of on a retry aren't hidden, so they come off the ledger's count
+        return measure(ledgerApproved() - approvedBefore - approvedOnRetry, getJson(SIMULATOR + "/sim/double-charges").asLong() - doublesBefore, routed, (int) unsettled, switches, onAtMs);
     }
 
-    // One charge over HTTP; the status code says what happened (as the API maps it); null if no answer came at all
-    private static Routed httpCharge(String target, String merchant, Priority priority) throws InterruptedException {
+    // What a client was told; routed is null if FlowControl never answered. askAgain: the client must retry with the same key
+    private record Sent(String merchant, String key, Priority priority, Routed routed, boolean askAgain) {}
+
+    // Real clients ask again with the same key until the answer is final (step 44c2); UNKNOWN counts the ones still unsettled
+    private static Map<ChargeOutcome, Long> settle(String target, List<Sent> pending) throws Exception {
+        long deadline = System.nanoTime() + SETTLE_WITHIN.toNanos();
+        List<Future<ChargeOutcome>> answers = new ArrayList<>();
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Sent sent : pending) {
+                answers.add(executor.submit(() -> {
+                    while (System.nanoTime() < deadline) {
+                        Routed again = httpCharge(target, sent.merchant(), sent.key(), sent.priority()).routed();
+                        ChargeOutcome outcome = again == null ? null : again.result().outcome();
+                        if (outcome == ChargeOutcome.APPROVED || outcome == ChargeOutcome.DECLINED || outcome == ChargeOutcome.FAILED) {
+                            return outcome; // final: charged, declined, or nothing charged
+                        }
+                        Thread.sleep(ASK_EVERY); // no answer, 202 UNKNOWN, 409 in progress, 503: ask again later
+                    }
+                    return ChargeOutcome.UNKNOWN;
+                }));
+            }
+        }
+        Map<ChargeOutcome, Long> counts = new EnumMap<>(ChargeOutcome.class);
+        for (Future<ChargeOutcome> answer : answers) {
+            counts.merge(answer.get(), 1L, Long::sum);
+        }
+        return counts;
+    }
+
+    // One charge over HTTP; the status code says what happened (as the API maps it)
+    private static Sent httpCharge(String target, String merchant, String key, Priority priority) throws InterruptedException {
         HttpRequest request = HttpRequest.newBuilder(URI.create(target + "/charges")).timeout(Duration.ofSeconds(2))
                 .header("Content-Type", "application/json").header("Merchant-Id", merchant)
-                .header("Idempotency-Key", UUID.randomUUID().toString())
+                .header("Idempotency-Key", key)
                 .header("Payment-Priority", priority == Priority.BATCH ? "batch" : "interactive")
                 .POST(HttpRequest.BodyPublishers.ofString("{\"amountCents\":1000}")).build();
         long start = System.nanoTime();
@@ -514,7 +554,7 @@ public class Main {
             
             // The server's own error page is HTML, not JSON, so the client can't know what happened
             if (!response.headers().firstValue("Content-Type").orElse("").contains("json")) {
-                return null; // nginx's own error page (instance down): FlowControl never answered, so the outcome is unknown to the client
+                return new Sent(merchant, key, priority, null, true); // nginx's own error page (instance down): FlowControl never answered, so the outcome is unknown to the client
             }
             ChargeOutcome outcome = switch (response.statusCode()) {
                 case 201 -> ChargeOutcome.APPROVED;
@@ -524,10 +564,12 @@ public class Main {
                 case 202 -> ChargeOutcome.UNKNOWN;
                 default -> ChargeOutcome.REJECTED; // 503: refused for capacity, nothing charged
             };
-            String provider = JSON.readTree(response.body()).path("provider").asString(null);
-            return new Routed(provider, priority, new ChargeResult(outcome, null, Duration.ofNanos(System.nanoTime() - start)));
+            JsonNode body = JSON.readTree(response.body());
+            Routed routed = new Routed(body.path("provider").asString(null), priority, new ChargeResult(outcome, null, Duration.ofNanos(System.nanoTime() - start)));
+            boolean storeDown = response.statusCode() == 503 && body.path("detail").asString("").contains("idempotency store unavailable");
+            return new Sent(merchant, key, priority, routed, storeDown); // 503 for the store means "retry with the same key"; for capacity, nothing was charged
         } catch (IOException e) {
-            return null; // the server never answered
+            return new Sent(merchant, key, priority, null, true); // the server never answered
         }
     }
 
