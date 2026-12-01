@@ -74,6 +74,11 @@ services:
     ports: ["8083:8080"]
     profiles: [three]
 
+  k6: # the load tool (step 45), only with --profile bench: docker compose --profile bench run --rm --no-deps k6 run /scripts/charges.js
+    image: grafana/k6:2.4.0
+    profiles: [bench]
+    volumes: ["./k6:/scripts:ro"]
+
   nginx:
     image: nginx:1.29-alpine
     volumes: ["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"]
