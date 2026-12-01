@@ -1,6 +1,7 @@
 package io.flowcontrol;
 
 import io.flowcontrol.control.Controller;
+import io.flowcontrol.control.Membership;
 import io.flowcontrol.engine.AttemptStore;
 import io.flowcontrol.engine.ChargeService;
 import io.flowcontrol.engine.RedisAttemptStore;
@@ -218,6 +219,18 @@ public class FlowControlConfig {
     Admission redisAdmission(StringRedisTemplate redis, Settings settings) {
         log.info("Limits: shared in Redis ({}/s global, {}/s per merchant, across all instances)", settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
         return new RedisAdmission(redis, settings.globalLimitPerSecond(), settings.merchantLimitPerSecond());
+    }
+
+    // With limits in Redis, the provider limits follow the instances alive instead of the configured count (step 44)
+    @Bean
+    @ConditionalOnProperty(name = "flowcontrol.limit-store", havingValue = "redis")
+    Membership membership(StringRedisTemplate redis, Providers providers, Settings settings) {
+        List<Membership.Shared> shared = new ArrayList<>();
+        for (int i = 0; i < providers.all().size(); i++) {
+            shared.add(new Membership.Shared(providers.all().get(i), settings.providers().get(i).queueRatePerSecond()));
+        }
+        log.info("Provider limits: split by the instances alive (heartbeats in Redis), {} until the first heartbeat", settings.instances());
+        return new Membership(redis, shared, settings.instances());
     }
 
     // The router named in flowcontrol.routing, weighted to suit it (settings and providers are in the same order)
