@@ -7,6 +7,8 @@ import urllib.request
 
 SIMULATOR = "http://localhost:9090"
 TOXIPROXY = "http://localhost:8474"
+PROMETHEUS = "http://localhost:9091"  # with --profile monitor (step 52): k6 pushes into it, and each action is a Grafana annotation
+GRAFANA = "http://localhost:3000"
 WARMUP_S = 30
 K6_STARTUP_S = 1.5  # docker run until k6's first iteration; the events file records the real times anyway
 
@@ -14,6 +16,21 @@ K6_STARTUP_S = 1.5  # docker run until k6's first iteration; the events file rec
 def call(method, url, body=None):
     data = json.dumps(body).encode() if body is not None else None
     urllib.request.urlopen(urllib.request.Request(url, data, {"Content-Type": "application/json"}, method=method), timeout=5).read()
+
+
+def reachable(url):
+    try:
+        urllib.request.urlopen(url, timeout=1).read()
+        return True
+    except OSError:
+        return False
+
+
+def annotate(label):
+    try:  # a red line on every Grafana graph, tagged "chaos" (the dashboard shows that tag); no Grafana, no line
+        call("POST", f"{GRAFANA}/api/annotations", {"time": int(time.time() * 1000), "tags": ["chaos"], "text": label})
+    except OSError:
+        pass
 
 
 def docker(*args):
@@ -66,7 +83,9 @@ def main(argv):
                            "-e", f"RATE={options.get('rate', 450)}", "-e", f"DURATION={options.get('duration', '120s')}",
                            "-e", f"SHAPE={options.get('shape', 'steady')}", "-e", f"WARMUP={WARMUP_S}s",
                            "-e", f"RETRY={options.get('retry', 'none')}",
-                           "--out", f"json=/results/{name}.json.gz", "/scripts/charges.js"])
+                           "--out", f"json=/results/{name}.json.gz",
+                           *(["--out", "experimental-prometheus-rw"] if reachable(f"{PROMETHEUS}/-/ready") else []),
+                           "/scripts/charges.js"])
     
     measured_at = time.time() + K6_STARTUP_S + WARMUP_S
     log = []
@@ -77,6 +96,7 @@ def main(argv):
                 break
             act()
             log.append({"time": time.time(), "event": label})
+            annotate(label)
             print(f"chaos {at:5.0f} s  {label}", flush=True)
         k6.wait()
     finally:
