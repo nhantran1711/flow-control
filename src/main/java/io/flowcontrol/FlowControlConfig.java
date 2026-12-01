@@ -12,13 +12,18 @@ import io.flowcontrol.provider.HttpProvider;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.provider.SimulatedProvider;
 import io.flowcontrol.routing.Router;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.MeterBinder;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.ToDoubleFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -262,5 +267,38 @@ public class FlowControlConfig {
         // In systemic trouble: hold the breakers (nobody is cut off) and pause retries (they'd spend capacity everyone is short of)
         return new Controller(controlled, settings.controller().adaptiveRates(),
                 List.of(providers.breakers()::hold, chargeService::pauseRetries));
+    }
+
+    // What the control loop sees, as gauges read at each scrape (step 51): per provider from the latest tick, then the instance as a whole
+    @Bean
+    MeterBinder flowControlGauges(Providers providers, Controller controller, ChargeService chargeService, ObjectProvider<Membership> membership) {
+        return registry -> {
+            for (int i = 0; i < providers.all().size(); i++) {
+                int at = i;
+                Provider provider = providers.all().get(i);
+                ToDoubleFunction<ToDoubleFunction<Controller.ProviderView>> latest = read -> {
+                    List<Controller.ProviderView> views = controller.latest().providers();
+                    return at < views.size() ? read.applyAsDouble(views.get(at)) : Double.NaN; // NaN before the first tick
+                };
+                gauge(registry, "flowcontrol.provider.rate", provider, latest, Controller.ProviderView::rate, "charges/s this instance may send it");
+                gauge(registry, "flowcontrol.provider.throughput", provider, latest, Controller.ProviderView::perSecond, "charges/s measured");
+                gauge(registry, "flowcontrol.provider.latency.ratio", provider, latest, Controller.ProviderView::latencyRatio, "smoothed latency / normal");
+                gauge(registry, "flowcontrol.provider.error.rate", provider, latest, Controller.ProviderView::errorRate, "smoothed share failing");
+                gauge(registry, "flowcontrol.provider.in.flight", provider, latest, Controller.ProviderView::inFlight, "sent, not answered yet");
+                gauge(registry, "flowcontrol.provider.queued", provider, latest, Controller.ProviderView::queued, "waiting in our line for it");
+                Gauge.builder("flowcontrol.provider.breaker.open", provider,
+                                p -> p instanceof Provider.Guarded g && g.breaker().state() != CircuitBreaker.State.CLOSED ? 1 : 0)
+                        .tag("provider", provider.getId()).description("1 while its breaker is open or half-open").register(registry);
+            }
+            Gauge.builder("flowcontrol.systemic", controller, c -> c.latest().systemic() ? 1 : 0).description("1 in systemic mode").register(registry);
+            Gauge.builder("flowcontrol.unknowns.open", chargeService, ChargeService::openUnknowns).description("UNKNOWNs not reconciled yet").register(registry);
+            Gauge.builder("flowcontrol.dead.letters", chargeService, ChargeService::deadLetterCount).description("UNKNOWNs given up on").register(registry);
+            membership.ifAvailable(m -> Gauge.builder("flowcontrol.instances.alive", m, Membership::alive).description("instances heartbeating").register(registry));
+        };
+    }
+
+    private static void gauge(MeterRegistry registry, String name, Provider provider, ToDoubleFunction<ToDoubleFunction<Controller.ProviderView>> latest,
+                              ToDoubleFunction<Controller.ProviderView> read, String description) {
+        Gauge.builder(name, () -> latest.applyAsDouble(read)).tag("provider", provider.getId()).description(description).register(registry);
     }
 }
