@@ -1,381 +1,424 @@
 # FlowControl: results
 
-FlowControl is an engine that sits between a payment API and several payment providers. It decides which
-charges to send, where to send them, and what to do when a provider is slow, failing or overloaded. This document
-covers what was built, how it was measured, and what the measurements show, including where the system fails.
+FlowControl sits between an online shop and the payment providers, the companies that actually take the money.
+For each payment it decides whether to send it, where to send it, and what to do when a provider is slow, broken
+or too busy. This document explains what was built, how it was tested, and what the tests showed, including where
+the system fails.
 
-All provider numbers are **simulated**: the providers are a simulator with configurable capacity, latency and
-failure rate, not real payment networks. The results are about how the control mechanisms behave, not about any
-real provider.
+The payment providers are **fake**: a simulator whose size, speed and error rate can be set. So the results show how
+the ideas behave, not how any real payment company performs.
+
+## A few words used below
+
+| Word | Meaning |
+|---|---|
+| **payment ID** (idempotency key) | a unique ID the shop gives each payment. If the same ID arrives twice, the payment must only happen once |
+| **turned away** (rejected) | refused before being sent to a provider, so no money was taken |
+| **unknown** | the provider didn't answer within 250 ms, so nobody knows yet whether the money was taken |
+| **hidden payment** | money that was taken while the shop was told "unknown" |
+| **double charge** | a customer charged twice for the same payment ID. **Must always be 0** |
+| **checkout** / **batch** | checkout: a customer is waiting. Batch: it can wait (for example a monthly subscription). Tests use half of each |
+| **P99** | 99 out of 100 payments were at least this fast. A measure of the slow end |
+| **server** (instance) | one running copy of FlowControl. Several can run side by side |
 
 ## Summary
 
-**The question:** how can a payment system process as many charges as possible while keeping latency predictable,
-staying within each provider's capacity, and not letting one failure cascade into others?
+**The question:** how can a payment system handle as many payments as possible, keep waiting times short and
+steady, never overload a provider, and stop one problem from causing others?
 
-**The short answer, from the measurements:**
+**What the tests showed:**
 
-1. **Correctness first.** No run, under any fault (process kills, Redis outages, client retry storms), charged a
-   customer twice. The design rule behind that is *never resend a charge whose outcome is unknown; look it up
-   instead*. Idempotency records in Redis, written with compare-and-set, apply that rule across instances and
-   restarts.
-2. **Refusing early beats queueing late.** Limiting each provider to 90% of its capacity *before* sending cut
-   ambiguous outcomes under 2× overload from 30% to under 1%. Above capacity, the system admits a flat ~90% of
-   provider capacity and refuses the rest within milliseconds, so latency stays flat. Even at 5× capacity, P99
-   stayed under about 280 ms.
-3. **Priority protects the customer at checkout.** Background (batch) charges absorb the refusals first. Checkout
-   charges are refused only when checkout traffic alone exceeds capacity, and then within 1–2 points of the
-   arithmetic minimum.
-4. **The adaptive controller's value is recognising the situation, not tuning rates.** Telling a *local* fault (one
-   provider) from a *systemic* one (all providers), and switching off retries and circuit breakers in the systemic
-   case, cut refusals 3–5× under systemic faults. Adaptive (AIMD) rate tuning made things worse, because the
-   capacities were known, so it is off by default.
-5. **Where it fails.** A slow dependency rather than a dead one (Redis +50 ms → P99 +350 ms, with every health
-   check green). Demand above total capacity (a 10× flash sale refuses ~60% of checkout; only more provider capacity
-   fixes that). Losing Redis, where it deliberately fails closed and refuses everything. Clients that retry without
-   a budget, which turn a 15 s outage into a 3–5× load storm and a herd when it ends.
+1. **Nobody was ever charged twice.** Servers were killed, Redis (the shared store) went down, and clients
+   flooded the system with retries. In every test, double charges stayed at 0. The rule that makes this work: *if
+   you don't know whether a payment went through, never send it again; ask the provider instead.* The payment IDs
+   are kept in Redis, so every server follows that rule together, even after a restart.
+2. **Saying "no" early beats making people wait.** Each provider is sent at most 90% of what it can handle, and
+   anything over that is turned away before it is sent. With twice as many payments as the providers could take,
+   this cut "unknown" results from 30% to under 1%. Above the limit, the system keeps letting through a steady
+   amount and turns the rest away in milliseconds. Even at 5 times the limit, P99 stayed under about 280 ms.
+3. **The waiting customer comes first.** Batch payments are turned away first. Checkout payments are only turned
+   away once checkout alone is more than the providers can take, and then hardly more than the maths requires.
+4. **The smart part is noticing what kind of trouble it is.** The useful thing the controller does is tell "one
+   provider is in trouble" from "all providers are". When all are, it switches off retries and circuit breakers,
+   and that cut refusals 3 to 5 times. Automatically adjusting each provider's speed limit made things worse,
+   because the limits were already known. That feature is switched off.
+5. **Where it fails:**
+   - Redis becoming *slow*, not dead: 50 ms slower made the slowest payments 350 ms slower, while every health
+     check stayed green.
+   - More payments than the providers can take in total: in a sale with 10 times the normal traffic, about 60% of
+     checkout was turned away. Only more provider capacity fixes that.
+   - Redis going down: the system stops taking payments on purpose (it "fails closed"). That's safer than charging
+     without a record.
+   - Clients that retry without a limit: a 15-second outage became 3 to 5 times the normal traffic, plus a crowd
+     arriving all at once when it ended.
 
-## The system
+## How it is built
 
-### Deployment
+### The pieces
 
 ```mermaid
 flowchart LR
-    client["Clients / k6 load"] --> nginx["nginx :8080<br/>never resends a POST"]
+    client["Shops / test load"] --> nginx["nginx :8080<br/>shares out requests"]
     nginx --> app
 
-    subgraph app["FlowControl instances (2 or 3, identical)"]
+    subgraph app["FlowControl servers"]
         fc1["flowcontrol-1"]
         fc2["flowcontrol-2"]
         fc3["flowcontrol-3 (optional)"]
     end
 
-    app -->|"idempotency records, limits,<br/>pending UNKNOWNs, heartbeats"| redis[("Redis")]
-    app <-->|"batch charges"| kafka[("Kafka")]
-    app -->|"charges and lookups (HTTP)"| sim["Provider simulator<br/>A / B / C"]
+    app -->|"payment IDs, limits,<br/>payments to check on, who's alive"| redis[("Redis<br/>shared memory")]
+    app <-->|"batch payments"| kafka[("Kafka<br/>queue")]
+    app -->|"payments and look-ups"| sim["Fake providers<br/>A / B / C"]
 
-    subgraph monitoring["Monitoring"]
-        prometheus["Prometheus"]
+    subgraph monitoring["Graphs"]
+        prometheus["Prometheus<br/>collects numbers"]
         grafana["Grafana dashboard"]
     end
 
-    prometheus -->|"scrapes every 5 s"| app
+    prometheus -->|"reads every 5 s"| app
     grafana --> prometheus
-    client -.->|"k6 pushes its metrics"| prometheus
+    client -.->|"the test tool sends its numbers too"| prometheus
 ```
 
-For network-fault tests, Toxiproxy sits on the links from the instances to Redis and to the simulator. It can add
-latency, refuse connections, or let connections hang.
+All the servers are identical. Anything they must agree on is kept in Redis:
+- which payment IDs are already taken;
+- the shared speed limits;
+- the "unknown" payments still to be checked;
+- which servers are alive.
 
-Every instance is identical and stateless apart from caches. Anything that must agree across instances lives in
-Redis: who has claimed an idempotency key, the shared rate limits, the UNKNOWN charges waiting to be looked up, and
-which instances are alive. nginx never resends a request to a second instance (`proxy_next_upstream off`), because a
-POST may already have charged.
+nginx never sends a payment to a second server after the first one has it, because the first may already have taken
+the money.
 
-### The path of one charge inside an instance
+For network tests, a tool called Toxiproxy sits between the servers and Redis, and between the servers and the fake
+providers. It can slow the connection down, cut it, or make it hang.
+
+### What happens to one payment
 
 ```mermaid
 flowchart TD
-    api["POST /charges<br/>Merchant-Id, Idempotency-Key, Payment-Priority"] --> claim
+    api["A payment arrives<br/>shop, payment ID, checkout or batch"] --> claim
 
-    claim{"Step 1: claim the key<br/>Redis SET NX"} -->|"seen before"| replay["Replay the stored answer<br/>(or 409 while in progress)"]
-    claim -->|"new"| admit{"Step 2: admission<br/>global + merchant token buckets<br/>(batch leaves a reserve for checkout)"}
-    admit -->|"over the limit"| throttled["429 THROTTLED + Retry-After<br/>nothing charged"]
-    admit -->|"admitted"| route["Step 3: scored router<br/>latency, errors, cost, congestion"]
+    claim{"Step 1: is this payment ID new?<br/>(checked in Redis)"} -->|"seen before"| replay["Send back the first answer<br/>(or 'still working on it')"]
+    claim -->|"new"| admit{"Step 2: under the speed limits?<br/>overall and per shop;<br/>batch leaves room for checkout"}
+    admit -->|"no"| throttled["429: too many, try again later<br/>no money taken"]
+    admit -->|"yes"| route["Step 3: pick the best provider<br/>speed, errors, fees, how busy"]
 
     route --> stack
-    subgraph stack["Per provider, outermost first"]
-        breaker["Circuit breaker<br/>(grouped: never all open)"] --> queue["Paced queue<br/>token bucket at 90% of capacity ÷ instances alive,<br/>checkout before batch, deadline-aware"]
-        queue --> measured["Measured<br/>time-aware EWMA of latency and errors"]
-        measured --> http["HTTP call, 250 ms timeout"]
+    subgraph stack["For each provider"]
+        breaker["Circuit breaker<br/>stops sending to a failing provider<br/>(never all at once)"] --> queue["Waiting line<br/>at most 90% of the provider's limit,<br/>checkout before batch"]
+        queue --> measured["Measuring<br/>how fast, how many errors"]
+        measured --> http["Send it, wait up to 250 ms"]
     end
 
-    http --> outcome{"Outcome"}
-    outcome -->|"APPROVED / DECLINED"| done["201 / 402, stored (24 h TTL)"]
-    outcome -->|"REJECTED (busy)"| spill["Spill over to another provider<br/>with the time left"]
-    outcome -->|"FAILED (nothing charged)"| retry["Retry on another provider<br/>within a 10% retry budget"]
-    outcome -->|"UNKNOWN (timed out)"| unknown["202 UNKNOWN<br/>never resent: scheduled for lookup"]
-    unknown --> reconciler["Reconciler (any instance)<br/>leases due keys from Redis,<br/>asks the provider what happened"]
+    http --> outcome{"Result"}
+    outcome -->|"approved / declined"| done["Answer the shop and keep the answer for 24 h"]
+    outcome -->|"too busy"| spill["Try another provider<br/>with the time left"]
+    outcome -->|"error, no money taken"| retry["Try another provider<br/>(at most ~10% extra)"]
+    outcome -->|"no answer in time"| unknown["Tell the shop 'unknown'<br/>never send it again"]
+    unknown --> reconciler["Checker (on any server)<br/>asks the provider later<br/>what really happened"]
 
-    controller["Controller, every 100 ms<br/>local vs systemic trouble"] -.->|"observes"| measured
-    controller -.->|"systemic: hold breakers,<br/>pause retries"| breaker
-    membership["Membership<br/>heartbeats in Redis"] -.->|"sets each bucket's rate"| queue
+    controller["Controller, every 100 ms<br/>one provider in trouble, or all?"] -.->|"watches"| measured
+    controller -.->|"all in trouble: breakers may not<br/>cut anyone off; pause retries"| breaker
+    membership["Who's alive<br/>(each server checks in via Redis)"] -.->|"shares the 90% between<br/>the servers that are alive"| queue
 ```
 
-The six outcomes, and what the client is told to do:
+The six possible results:
 
-| Outcome | Meaning | HTTP | Safe to retry? |
+| Result | What it means | HTTP code | Can the shop try again? |
 |---|---|---|---|
-| APPROVED | charged | 201 | no need |
-| DECLINED | the bank said no; final | 402 | no |
-| FAILED | the provider erred and charged nothing | 502 | yes, same key |
-| REJECTED | a provider (or we) refused before sending | 503 | yes, later, same key |
-| THROTTLED | over our rate limit | 429 + Retry-After | yes, after Retry-After |
-| UNKNOWN | no answer in time: **may have charged** | 202 | ask `GET /charges/{key}`, or re-POST the same key |
+| APPROVED | money taken | 201 | no need |
+| DECLINED | the customer's bank said no | 402 | no |
+| FAILED | the provider had an error, no money taken | 502 | yes, with the same payment ID |
+| REJECTED | too busy, no money taken | 503 | yes, a bit later, same ID |
+| THROTTLED | too many payments too fast | 429 | yes, after the `Retry-After` wait |
+| UNKNOWN | no answer in time: **money may have been taken** | 202 | look it up, or resend with the same ID (it won't charge twice) |
 
-**Stack:** Java 25, Spring Boot 4.2 on virtual threads, Redis 7 (Lua scripts for every multi-step update), Kafka
-4.1 (KRaft), nginx 1.29, Docker Compose; k6 2.4 for load, Toxiproxy 2.12 for network faults, Micrometer,
-Prometheus 3.5 and Grafana 12.1 for metrics.
+**Built with:** Java 25, Spring Boot 4.2, Redis 7, Kafka 4.1, nginx 1.29 and Docker Compose. Testing tools: k6 2.4
+(load), Toxiproxy 2.12 (network problems), and Prometheus 3.5 with Grafana 12.1 (graphs).
 
-## How it was measured
+## How it was tested
 
-**The scenario.** Three providers: A (500/s, 80 ms mean latency, 99.9% reliable), B (300/s, 120 ms, 99.5%) and C
-(200/s, 50 ms, 99.99%), 1,000/s in total. The headline load is 2,000/s: twice what the providers can take. Half the
-traffic is *checkout* (a customer waiting) and half is *batch* (subscriptions and the like, which can wait).
+**The setup.** Three fake providers:
+- A: 500 payments a second, 80 ms on average, 99.9% reliable;
+- B: 300 a second, 120 ms, 99.5% reliable;
+- C: 200 a second, 50 ms, 99.99% reliable.
 
-**Two benchmark harnesses.**
-- **Weeks 1–5, in process:** one JVM runs the engine and the simulated providers. Runs last 3 s, are repeated 3 times,
-  and each cell is the median (min–max shown where it matters). The loads are steady 900/s (90% of capacity),
-  steady 2,000/s, bursts, a 3,000/s spike, and faults: B 4× slower, C failing half its calls, C not answering,
-  everyone flaky, gradual degradation, flickering.
-- **Weeks 6–7, over HTTP:** the Compose stack at **half scale** (capacities 250/150/100, global limit 500/s), so
-  one machine can run it without becoming the bottleneck. Latencies and timeouts are unchanged, so queueing
-  behaves the same, just smaller: **450/s here is the 900/s healthy load**. Load comes from `Main --http` (week
-  6) or k6 (week 7, an independent tool, checked against `Main` first: P99 227 vs 226 ms, same admitted rate).
+That's 1,000 a second in total. The main overload test sends 2,000 a second, twice what the providers can take.
 
-**The truth comes from the providers' books, not the load tool.** The simulator keeps a ledger, so these are
-counted exactly:
+**Two ways of testing.**
+- **Weeks 1–5, all in one program:** FlowControl and the fake providers run together. Each test runs for 3 seconds
+  and is repeated 3 times, and the tables show the middle result. Tests include:
+  - normal traffic at 900 a second (90% of the total);
+  - overload at 2,000 a second;
+  - bursts, and a spike to 3,000 a second;
+  - broken providers: B 4 times slower, C failing half its payments, C not answering, everyone unreliable,
+    everyone getting slowly worse, and on-off problems.
+- **Weeks 6–7, the real setup over the network, at half size:** providers 250/150/100 a second and an overall
+  limit of 500, so that one computer could run everything. Speeds and time limits are unchanged, so the behaviour is
+  the same, just smaller. **At half size, 450 a second is the "normal traffic" test.** The load came from the built-in
+  tester in week 6 and from k6, a separate tool, in week 7. Both tools were checked against each other first: P99 of
+  227 vs 226 ms, and the same number of payments let through.
 
-| Measure | Definition |
-|---|---|
-| rejected | refused before sending (503 or 429): nothing charged |
-| UNKNOWN | no answer within the 250 ms timeout: the customer may or may not have been charged |
-| **hidden charges** | charges the provider approved that the caller wasn't told were approved (UNKNOWNs that went through) |
-| **double charges** | idempotency keys approved more than once across all providers. **Must be 0** |
-| still unknown | UNKNOWNs nobody had settled when the run ended |
-| checkout rejected | share of checkout charges refused |
+**The truth comes from the fake providers' own records,** not from the test tools. The simulator writes down every
+payment, so double charges and hidden payments are counted exactly.
 
-**Discipline.** Change one thing per row, so neighbouring rows show one effect. Repeat runs and show ranges, because
-single runs misled more than once. Before trusting a load test, check that the machine isn't the bottleneck: a
-fresh JVM needs ~30 s of warm-up, and an early HTTP run was CPU starvation, not a bug.
+**Rules followed:**
+- Change only one thing between two rows of a table, so you can see what that one thing does.
+- Repeat tests, because single runs misled more than once.
+- Check that the computer isn't the bottleneck. Freshly started Java servers need about 30 s to warm up, and one
+  early test was slow because the computer was overloaded, not because of a bug.
 
-## Findings
+## What we found
 
-### 1. Overload: refuse before sending, keep headroom, let priority decide who waits (week 2)
+### 1. Too much traffic: say "no" early, keep spare room, let the waiting customer go first (week 2)
 
-Week 1 sent everything and let the providers' own queues overflow. Week 2 added limits before sending (one token
-bucket per provider), a 10% headroom, and a deadline-aware queue with priorities. In-process, median of 3 runs:
+In week 1, FlowControl sent everything and let the providers get swamped. Week 2 added three things:
+- **speed limits before sending:** a budget per provider, refilled every second (a *token bucket*);
+- **10% spare room:** each provider gets at most 90% of what it can take;
+- **a waiting line** where checkout goes before batch.
 
-| Load | Design | Rejected | UNKNOWN | Hidden charges | P99 ms | Checkout rejected |
+Each figure below is the middle result of 3 runs.
+
+| Traffic | Design | Turned away | Unknown | Hidden payments | P99 | Checkout turned away |
 |---|---|---|---|---|---|---|
-| 2,000/s | week 1: no limits | 47.1% | 30.5% | 1,793 | 249 | 46.7% |
-| | limit at 100% of capacity | 48.4% | 1.5% | 83 | 242 | 49.2% |
-| | limit at 90% | 53.5% | **0.2%** | **10** | **212** | 53.1% |
-| | 90% + queue + priority | 52.5% | 0.6% | 35 | 238 | **23.2%** |
-| bursts 450/s | limit at 90% | 16.7% | 0.4% | 5 | 212 | 16.1% |
-| | 90% + queue + priority | **1.0%** | 0.4% | 5 | 202 | **0.0%** |
+| 2,000/s | week 1: no limits | 47.1% | 30.5% | 1,793 | 249 ms | 46.7% |
+| | limit at 100% of what providers can take | 48.4% | 1.5% | 83 | 242 ms | 49.2% |
+| | limit at 90% | 53.5% | **0.2%** | **10** | **212 ms** | 53.1% |
+| | 90% + waiting line + checkout first | 52.5% | 0.6% | 35 | 238 ms | **23.2%** |
+| bursts, 450/s on average | limit at 90% | 16.7% | 0.4% | 5 | 212 ms | 16.1% |
+| | 90% + waiting line + checkout first | **1.0%** | 0.4% | 5 | 202 ms | **0.0%** |
 
-- **Limits before sending are the biggest single win:** UNKNOWN 30% → 1.5%, hidden charges 1,793 → 83. Overflowing
-  a provider doesn't lose charges cleanly; it turns them into "maybe charged".
-- **Headroom buys the rest.** At 100% utilisation a provider's queue is unstable (UNKNOWN ranged 0.9–3.3% between
-  runs); at 90% it's 0.2% and steady. Cost: ~5 points more refusals.
-- **The queue absorbs bursts** (16.7% → 1.0% rejected) and **priority moves refusals onto batch** (checkout 53% → 23%).
+- **Limits before sending made the biggest difference:** unknown results fell from 30% to 1.5%, and hidden payments
+  from 1,793 to 83. Overloading a provider doesn't just lose payments; it turns them into "maybe charged".
+- **The 10% spare room did the rest.** A provider running at 100% is unstable: unknown results jumped between 0.9%
+  and 3.3% from run to run. At 90% it was 0.2% and steady. The cost is about 5 more payments in 100 turned away.
+- **The waiting line smooths out bursts** (16.7% turned away fell to 1.0%). **Checkout first** moves the refusals onto
+  batch: checkout turned away fell from 53% to 23%.
 
-### 2. Routing: weight by capacity; score when providers misbehave (week 3)
+### 2. Picking a provider: share by size, and score them when they misbehave (week 3)
 
-One change per column (in process):
+Each column changes one thing:
 
-| Load | Metric | Round robin (week 2) | Smooth weighted | Power of two | Scored | Scored + spillover |
+| Traffic | Measure | Take turns (week 2) | Share by size | Best of two random | Scored | Scored + try another |
 |---|---|---|---|---|---|---|
-| 900/s | rejected | 14.2% | **0.0%** | 1.9% | 1.6% | 1.0% |
-| 2,000/s | checkout rejected | 23.9% | 13.2% | 16.3% | 15.2% | **12.0%** |
-| B 4× slower | UNKNOWN / hidden | 11.6% / 305 | 10.6% / 277 | 5.7% / 150 | **5.3% / 142** | 5.5% / 148 |
-| B 4× slower | checkout rejected | 8.4% | 9.4% | 2.2% | **0.6%** | 1.2% |
+| 900/s | turned away | 14.2% | **0.0%** | 1.9% | 1.6% | 1.0% |
+| 2,000/s | checkout turned away | 23.9% | 13.2% | 16.3% | 15.2% | **12.0%** |
+| B 4× slower | unknown / hidden | 11.6% / 305 | 10.6% / 277 | 5.7% / 150 | **5.3% / 142** | 5.5% / 148 |
+| B 4× slower | checkout turned away | 8.4% | 9.4% | 2.2% | **0.6%** | 1.2% |
 | C fails half | failed | 3.8% | 3.7% | 3.9% | **1.2%** | 1.6% |
 
-- **Weighting by capacity is free and fixes healthy traffic:** round robin sent C (capacity 200) a third of the load.
-- **No router wins everywhere.** With healthy providers, smooth weighted is exact. When providers misbehave, the
-  scored router (latency, error rate, cost and congestion in one score) is the only one that sees failures, and it
-  halves hidden charges. Since UNKNOWN and hidden charges are the dangerous numbers, scored + spillover is the default.
-- Load-aware routers can **herd**: everyone piles onto whichever provider looked idle a moment ago (power of two
-  fixes most of it).
+- **Sharing by size costs nothing and fixes normal traffic.** Taking turns sent the smallest provider, C, a third of
+  everything.
+- **No method wins everywhere.** When all providers behave, sharing by size is exact. When they misbehave, the
+  *scored* method is the only one that notices errors, and it halves hidden payments. It gives each provider one
+  score from its speed, error rate, fees and how busy it is. Unknown results and hidden payments are the dangerous
+  numbers, so "scored + try another when busy" is the default.
+- Methods that chase the least busy provider can cause a **stampede**: everyone piles onto whichever provider looked
+  free a moment ago. "Best of two random" avoids most of it.
 
-### 3. Resilience: built for local faults, harmful in systemic ones (week 4)
+### 3. Handling failures: good when one provider breaks, harmful when all do (week 4)
 
-Adding circuit breakers, retries of FAILED charges, and the UNKNOWN reconciler, one at a time (in process):
+Week 4 added three things, one at a time:
+- **circuit breakers:** stop sending to a provider that keeps failing;
+- **retries:** try a failed payment elsewhere, only when no money was taken;
+- **a checker:** finds out what happened to every "unknown" payment.
 
-| Load | Metric | Week 3 | + breakers | + retries | + reconciler |
+| Traffic | Measure | Week 3 | + breakers | + retries | + checker |
 |---|---|---|---|---|---|
-| any | **still unknown** at the end | up to 140 | up to 52 | up to 48 | **0 everywhere** |
-| B 4× slower | UNKNOWN / hidden | 5.2% / 132 | **1.9% / 50** | 1.8% / 47 | 1.9% / 48 |
+| any | **still unknown at the end** | up to 140 | up to 52 | up to 48 | **0 every time** |
+| B 4× slower | unknown / hidden | 5.2% / 132 | **1.9% / 50** | 1.8% / 47 | 1.9% / 48 |
 | C fails half | failed | 1.7% | 0.8% | **0.1%** | 0.1% |
-| everyone flaky | rejected / checkout rejected | 2.1% / 0.0% | 14.5% / 5.0% | **29.9% / 18.0%** | 27.2% / 15.9% |
+| everyone unreliable | turned away / checkout turned away | 2.1% / 0.0% | 14.5% / 5.0% | **29.9% / 18.0%** | 27.2% / 15.9% |
 
-- **The reconciler is the correctness win:** every UNKNOWN is looked up until the provider says what happened, so
-  no charge stays "maybe" without anyone asking.
-- **Breakers and retries help when one provider is in trouble and hurt when all are.** When everyone is flaky,
-  breakers cut off capacity that was still useful, and retries spend the capacity that's left: refusals went from
-  2% to 30%. Retries are only of FAILED charges (nothing charged), never of UNKNOWN, and limited to a 10% budget.
+- **The checker is the big safety win.** Every "unknown" payment is followed up until the provider says what
+  happened, so no payment stays "maybe" forever.
+- **Breakers and retries help when one provider is in trouble, and hurt when all are.** With everyone unreliable,
+  breakers shut off providers that were still useful, and retries used up what capacity was left. Payments turned
+  away rose from 2% to 30%. (Retries only happen when no money was taken, never after "unknown", and add at most 10%.)
 
-### 4. The adaptive controller: recognise the situation (week 5)
+### 4. The controller: work out what kind of trouble it is (week 5)
 
-A control loop runs every 100 ms. If the troubled providers hold half the capacity or more for 2 ticks, the trouble
-is **systemic**. It ends only when they're under a quarter for 3 ticks (hysteresis, so the mode doesn't flap). In
-systemic mode, breakers are held closed and retries pause.
+A controller checks every 100 ms. If providers holding half the capacity or more are in trouble for 2 checks in a
+row, it's **"everyone's in trouble" mode**. It only ends when fewer than a quarter are in trouble for 3 checks in a
+row. Using two thresholds stops it flipping back and forth. In that mode, it keeps the breakers from cutting off
+providers and pauses retries.
 
-| Load | Metric | Week 4 | + systemic mode | + AIMD rates |
+| Traffic | Measure | Week 4 | + "everyone's in trouble" mode | + automatic speed limits |
 |---|---|---|---|---|
-| everyone flaky | rejected / checkout rejected | 17.1% / 13.6% | **2.4% / 0.8%** | 1.7% / 0.8% |
-| degrades gradually | rejected / checkout rejected | 16.5% / 4.2% | **4.9% / 1.7%** | 3.7% / 2.0% |
-| flickers | rejected / checkout rejected | 32.9% / 21.1% | **6.9% / 3.2%** | 10.4% / 3.5% |
-| B 4× slower (local) | UNKNOWN / hidden | 1.8% / 45 | 1.9% / 48 | **5.7% / 153** |
+| everyone unreliable | turned away / checkout turned away | 17.1% / 13.6% | **2.4% / 0.8%** | 1.7% / 0.8% |
+| everyone slowly worse | turned away / checkout turned away | 16.5% / 4.2% | **4.9% / 1.7%** | 3.7% / 2.0% |
+| on-off problems | turned away / checkout turned away | 32.9% / 21.1% | **6.9% / 3.2%** | 10.4% / 3.5% |
+| only B 4× slower | unknown / hidden | 1.8% / 45 | 1.9% / 48 | **5.7% / 153** |
 
-- **Systemic mode cuts refusals 3–5× under systemic faults and changes nothing under local ones** (0 mode switches).
-  Without hysteresis, flickering faults caused 8 switches instead of 2, and a local slowdown raised a false alarm.
-- **AIMD (TCP-style additive increase, multiplicative decrease of each provider's rate) made things worse.** It is
-  built for capacity you don't know. Here capacity is known and the routing already moves traffic off a slow
-  provider, so AIMD's cuts only shuffled load, set off false systemic alarms, and tripled hidden charges. It is
-  kept, but off by default.
+- **The mode cut refusals 3 to 5 times when everyone was in trouble, and changed nothing when only one provider
+  was.** It never switched on wrongly. Without the two thresholds, on-off problems flipped it 8 times instead of 2,
+  and one slow provider set off a false alarm.
+- **Automatically adjusting each provider's speed limit made things worse.** This method (*AIMD*, the one the
+  internet's TCP uses) is meant for limits you don't know. Here the limits were known, and the scoring already
+  moved traffic away from a slow provider. So its cuts only shuffled traffic around, set off false alarms, and
+  tripled hidden payments when B was slow. It is still there, but switched off.
 
-### 5. More than one instance: correctness survives, capacity must be shared (week 6)
+### 5. Several servers: keep payments safe, share the limits (week 6)
 
-**Adding a second instance broke correctness before it broke performance.** With each instance keeping its own
-records, sending the same idempotency key to both charged **11–12 of 20 keys twice**. A crash forgot an UNKNOWN,
-and the client's retry was charged again. Limits doubled. Moving the records, the limits and the reconciler's queue
-into Redis fixed each one: **0 of 20 charged twice**, the crashed instance's UNKNOWNs were settled by the other
-instance within seconds, and a merchant's limit held at its value across instances.
+**Adding a second server broke safety before it broke speed.** At first each server kept its own list of payment
+IDs. Sending the same ID to both servers charged **11–12 of 20 payments twice**. A crashed server forgot its
+"unknown" payments, so a retry charged the customer again. And every limit doubled.
 
-The week 6 benchmark (HTTP, half scale, 3 runs; 2× overload = 1,000/s against a 500/s global limit):
+Moving the payment IDs, the limits and the "check later" list into Redis fixed all three:
+- **0 of 20** charged twice;
+- a crashed server's "unknown" payments were checked by the other server within seconds;
+- each shop's limit stayed the same however many servers there were.
 
-| Row | Admitted/s | Checkout rejected | Double charges |
+The week 6 test, over the network at half size, with 1,000 payments a second against a limit of 500 (each figure
+is the middle of 3 runs):
+
+| Setup | Let through per second | Checkout turned away | Double charges |
 |---|---|---|---|
-| 1 instance, limits in Redis | 516 | 48.9% | 0 |
-| 2 instances, limits in Redis | 516 | 49.0% | 0 |
-| 3 instances, limits in Redis | 516 | 49.0% | 0 |
-| 2 instances, limits local to each | 999 (2× the limit) | 21.4% | 0 |
-| 2 instances, Redis + **batch reserve** in the global bucket | 513 | **8.9%** | 0 |
+| 1 server, limits in Redis | 516 | 48.9% | 0 |
+| 2 servers, limits in Redis | 516 | 49.0% | 0 |
+| 3 servers, limits in Redis | 516 | 49.0% | 0 |
+| 2 servers, each with its own limits | 999 (twice the limit) | 21.4% | 0 |
+| 2 servers, Redis + **room kept for checkout** | 513 | **8.9%** | 0 |
 
-- **A shared limit holds exactly**, at any instance count. Local limits admit N× the limit.
-- **The shared limit was priority-blind** (batch took checkout's tokens) until batch had to leave 20% of the bucket
-  for checkout: checkout rejected 49% → 8.9%.
-- **Cost of Redis on the hot path:** ~1.2 ms per charge (0.94 ms idempotency records, 0.27 ms admission), against
-  provider latencies of 50–120 ms.
-- **Killing an instance mid-run** (steady 900 at half scale): with each instance feeding providers a fixed 1/N, the
-  survivor kept only half the capacity (28.7% refused). With **live membership** (heartbeats in Redis; each instance
-  takes 90% ÷ instances alive), it took over the dead one's share within ~1 s: 15.3% refused, checkout 3.9%.
-- **Killing Redis** fails closed: everything refused with 503, nothing sent without a record. When clients retried
-  with the same key afterwards, every charge was settled (except one key in one of three runs, still unexplained),
-  with 0 double charges.
+- **A shared limit holds exactly,** however many servers there are. Separate limits let through twice as much
+  with two servers.
+- **At first the shared limit didn't care about checkout**, so batch used up checkout's share. Making batch leave 20%
+  of the limit for checkout cut checkout turned away from 49% to 8.9%.
+- **Redis costs about 1.2 ms per payment**, against the providers' 50–120 ms.
+- **Killing a server in the middle of a test** (normal traffic, half size): when each server had a fixed half of
+  each provider, the survivor kept only half the capacity, and 28.7% were turned away. Now each server checks in
+  with Redis and takes 90% ÷ the number of servers alive. The survivor took over the dead one's share within about
+  1 s: 15.3% turned away, and checkout 3.9%.
+- **Killing Redis:** the system stopped taking payments on purpose (503). Nothing was sent without a record. When
+  clients resent with the same ID afterwards, every payment was settled (except one ID in one of three runs, still
+  unexplained), and nobody was charged twice.
 
-### 6. Realistic load: shapes, faults over minutes, network faults, retrying clients (week 7)
+### 6. Real-life traffic: patterns, problems over minutes, network trouble, clients that retry (week 7)
 
-Measured with k6 against 2 instances at half scale, in 2-minute runs after a 30 s warm-up, and read as 5 s windows
-rather than one average. **These are single runs**: indicative, not medians.
+Tested with k6 against 2 servers at half size, in 2-minute runs after 30 s of warm-up, and read in 5-second slices
+instead of one average. **Each test was run once**, so treat small differences as noise.
 
-**Traffic shapes.** The system acts like a pipe that admits ~450/s (90% of capacity) and refuses the rest within
-milliseconds:
+**Traffic patterns.** The system behaves like a pipe: it lets through about 450 a second (90% of capacity) and turns
+the rest away in milliseconds.
 
-| Shape | Peak sent/s | Whole run rejected | Checkout rejected | Worst 5 s window P99 |
+| Pattern | Busiest moment (per second) | Turned away overall | Checkout turned away | Slowest 5-second slice, P99 |
 |---|---|---|---|---|
-| ramp 225 → 1,125 → 225 | 1,125 | 37.9% | 5.7% | 240 ms |
-| flash sale (225, then 2,250 for 30 s) | 2,250 | 62.0% | 46.7% | 282 ms |
-| compressed day (90 → lunch 630 → evening 720) | 720 | 12.7% | 0.2% | 234 ms |
-| random spikes (six 2–4× spikes) | ~1,700 | 31.1% | 12.1% | 262 ms |
+| ramp: 225 → 1,125 → 225 | 1,125 | 37.9% | 5.7% | 240 ms |
+| flash sale: 225, then 2,250 for 30 s | 2,250 | 62.0% | 46.7% | 282 ms |
+| a day squeezed into 2 minutes: night 90, lunch 630, evening 720 | 720 | 12.7% | 0.2% | 234 ms |
+| random spikes: six, each 2–4× normal | about 1,700 | 31.1% | 12.1% | 262 ms |
 
-- **Graceful degradation:** at 5× capacity, admitted throughput stayed flat and nothing collapsed.
-- **Capacity is set by provider pacing (450/s), not by the admission limit (500/s).**
-- **Reaction and recovery are fast:** every spike was back to ~0% refused in the 2 s window after it ended, with no
-  lag on the way down.
-- **Size for the peak, not the average:** the compressed day averages 356/s, well under capacity, yet refuses 12.7%
-  (all batch) at its peaks.
+- **Nothing collapsed.** At 5 times capacity, the amount let through stayed level.
+- **The real limit is the providers' pace (450 a second), not the overall limit (500).**
+- **It reacts and recovers fast.** After every spike, refusals were back to about 0% within 2 seconds, and nothing
+  lingered afterwards.
+- **Plan for the busiest moment, not the average.** The squeezed day averages 356 a second, well under capacity, yet
+  12.7% was turned away at its peaks (all of it batch).
 
-**Faults on a schedule** (steady 450/s, 15 s each):
+**Problems on a timetable** (normal traffic, each problem lasting 15 s unless noted):
 
-| Fault | Refused during it | P99, answered charges | Recovery |
+| Problem | Turned away during it | P99 of answered payments | Back to normal |
 |---|---|---|---|
-| provider C 20× slower (30 s) | ~19% (C's share of capacity) | flat, ~230 ms | < 5 s |
-| Redis +5 ms per reply | unchanged | +41 ms | – |
-| Redis +50 ms per reply | 7–9% | **536–587 ms** | < 5 s |
-| Redis refusing connections | 100% (fails closed) | – | < 5 s |
-| Redis hanging (no data) | 100% (the 200 ms timeout turns a hang into a clean failure) | – | < 5 s |
-| kill one of two instances | 9% in the kill window, then 0.5–0.8% | ~225 ms | ~1 s |
+| provider C 20× slower, for 30 s | about 19% (C's share of the capacity) | steady, about 230 ms | within 5 s |
+| Redis 5 ms slower | no change | 41 ms slower | – |
+| Redis 50 ms slower | 7–9% | **536–587 ms** | within 5 s |
+| Redis refusing connections | 100% (stops on purpose) | – | within 5 s |
+| Redis hanging (no reply) | 100% (a 200 ms time limit turns the hang into a clean failure) | – | within 5 s |
+| one of two servers killed | 9% just then, then 0.5–0.8% | about 225 ms | about 1 s |
 
-- **Slow is worse than dead.** +5 ms on Redis costs ~40 ms per charge, because a charge makes ~8 sequential Redis
-  round trips. +50 ms breaks a 300 ms SLO while every health check stays green and nothing in the system reacts:
-  the breakers and the controller watch providers, not Redis.
-- **Timeouts turn partial failures into clean ones:** a hung Redis behaved exactly like a dead one, because Redis
-  commands time out after 200 ms (the client library's default is 60 s).
+- **Slow is worse than dead.** Each payment makes about 8 trips to Redis, one after the other, so 5 ms slower
+  becomes about 40 ms slower per payment. At 50 ms slower, a 300 ms target breaks. Yet every health check stays
+  green, and nothing reacts, because the breakers and the controller watch the providers, not Redis.
+- **Time limits turn a hang into a clean failure.** A hanging Redis behaved just like a dead one, because Redis
+  requests give up after 200 ms. The library's default is 60 seconds.
 
-**Clients that retry** (Redis down for 15 s; up to 5 tries with the same key):
+**Clients that retry** (Redis down for 15 s; each payment tried up to 5 times, always with the same payment ID):
 
-| Client | Tries per charge | Peak tries/s (offered 450/s) | Checkout rejected | Recovery after the outage |
+| How the client retries | Tries per payment | Busiest moment, tries per second (normal: 450) | Checkout turned away | Right after the outage |
 |---|---|---|---|---|
-| no retries | 1.00 | 450 | 23.4% | 2.9% refused in the first 5 s after |
-| naive (retry at once) | 2.04 | **2,250** | 22.5% | 0.3% refused in the first 5 s after |
-| exponential backoff + jitter, honouring Retry-After | 1.98 | 1,587 | **10.0%** | slower: 25%, then 14% refused |
+| no retries | 1.00 | 450 | 23.4% | 2.9% turned away in the first 5 s |
+| retry at once | 2.04 | **2,250** | 22.5% | 0.3% turned away in the first 5 s |
+| wait longer each time, with some randomness, and respect `Retry-After` | 1.98 | 1,587 | **10.0%** | slower: 25%, then 14% turned away |
 
-- **Retries are safe** (0 double charges) because every try uses the same idempotency key.
-- **Retries don't buy success at capacity.** Every retry pushes load past capacity and causes more refusals.
-- **Naive retries become a 5× storm** against a dead dependency and gain nothing.
-- **Backoff rescues charges that span the outage, but still storms ~3×.** The fixed `Retry-After: 1` lines the
-  clients' retries up into waves, so the backlog arrives as a herd when Redis returns. It also costs waiting: P99
-  ~3.5 s even while healthy, because a refused charge waits at least the 1 s Retry-After.
+- **Retrying is safe** (no double charges) because every try uses the same payment ID.
+- **When the system is already full, retries don't help.** Each retry adds load, so more payments get turned away.
+- **Retrying at once multiplies traffic 5 times** against something that is down, and gains nothing.
+- **Waiting between tries saves payments that last through the outage, but still triples the traffic.** Every
+  client is told to wait exactly 1 second, so their retries arrive in waves, and the backlog hits all at once when
+  Redis comes back. It also makes people wait: P99 was about 3.5 s even when nothing was wrong, because a refused
+  payment waits at least that 1 second.
 
 ## Where it holds and where it fails
 
-Judged against a candidate SLO (checkout P99 < 300 ms and checkout refused < 1%), using the runs above. These
-verdicts are read from existing runs; the full benchmark of every shape × fault (step 50) was not run.
+Measured against a sample target: 99 of 100 checkout payments answered within 300 ms, and fewer than 1 in 100
+checkout payments turned away. These verdicts come from the tests above. The full test of every pattern against
+every problem (step 50) was not run.
 
-| Situation | Checkout P99 < 300 ms | Checkout refused < 1% | Why |
+| Situation | Fast enough (P99 < 300 ms)? | Few enough turned away (< 1%)? | Why |
 |---|---|---|---|
-| healthy, up to 90% of capacity | holds | holds | the design point |
-| compressed day (peaks 1.6× the healthy load) | holds | holds | batch absorbs the peaks |
-| overload up to ~1.6× capacity | holds | holds | priority: checkout alone still fits |
-| overload past ~2× capacity, flash sales | holds | **fails** | checkout alone exceeds capacity: arithmetic, not control |
-| one provider slow or failing | holds | borderline (0.7–1.7%) | its share of capacity is gone for the duration |
-| one of two instances killed | holds | holds after ~1 s | live membership takes over its share |
-| Redis slow (+50 ms) | **fails** | fails | ~8 sequential round trips amplify it; nothing reacts |
-| Redis down or hanging | – | **fails (100%)** | fails closed on purpose: no record, no charge |
-| clients retrying with backoff | **fails** (~3.5 s) | improves (23% → 10% in an outage) | retries trade refusals for waiting and extra load |
+| normal traffic, up to 90% of capacity | yes | yes | what it was designed for |
+| a squeezed day (peaks 1.6× normal) | yes | yes | batch takes the refusals at the peaks |
+| up to about 1.6× capacity | yes | yes | checkout alone still fits |
+| past about 2× capacity, flash sales | yes | **no** | checkout alone is more than the providers can take: maths, not a bug |
+| one provider slow or failing | yes | borderline (0.7–1.7%) | its share of the capacity is gone while it lasts |
+| one of two servers killed | yes | yes, after about 1 s | the survivor takes over its share |
+| Redis slow (50 ms) | **no** | no | about 8 trips per payment multiply the delay; nothing reacts |
+| Redis down or hanging | – | **no (100%)** | stops on purpose: no record, no payment |
+| clients that wait and retry | **no** (about 3.5 s) | better (23% → 10% during an outage) | retries swap refusals for waiting and extra load |
 
-## Limits of this study
+## Limits of these tests
 
-- **Simulated providers.** Real providers have latency tails, rate limits and failure modes the simulator doesn't
-  model, and their capacity isn't known in advance (which is exactly where AIMD might earn its place).
-- **One machine.** Everything, including the load generator, shared one machine (12 CPUs), so it ran at half scale
-  with warmed-up JVMs. Network latency between containers is far below a real network's.
-- **Short and few runs.** Weeks 1–5 used 3 s runs (3 repeats); week 7 used single 2-minute runs. Differences of a
-  point or two in week 7 are within noise.
-- **One SLO, chosen here.** The 300 ms / 1% thresholds are illustrative, not a business requirement.
-- **Known gaps:** about 8 Redis round trips per charge (could be fewer); each instance learns about a failing
-  provider by itself (about twice the doomed charges with two instances); an instance restart costs more than its
-  crash (17.8% refused in the window after it rejoined, not yet explained); about 20% of Kafka batch charges go
-  UNKNOWN under the 250 ms checkout timeout before being settled.
+- **Fake providers.** Real providers have slow outliers, limits and failures the simulator doesn't copy. And you
+  don't know their capacity in advance, which is exactly where automatic speed limits might be useful.
+- **One computer.** Everything ran on one machine (12 CPUs), including the test tool, so tests ran at half size
+  with warmed-up servers. The network between containers is much faster than a real one.
+- **Short or single tests.** Weeks 1–5 ran 3 seconds per test (3 repeats). Week 7 ran each 2-minute test once, so
+  a difference of a point or two there is noise.
+- **The target was chosen here.** The 300 ms and 1% targets are examples, not business requirements.
+- **Known weak spots:**
+  - about 8 trips to Redis per payment (could be fewer);
+  - each server learns about a broken provider on its own, so two servers send it about twice as many doomed payments;
+  - restarting a killed server cost more than the kill itself (17.8% turned away just after it came back; not yet
+    explained);
+  - about 20% of batch payments through Kafka come back "unknown" at first, because they use checkout's 250 ms time
+    limit, before the checker settles them.
 
-## Future work
+## What could come next
 
-- **The SLO benchmark (step 50):** every traffic shape × fault, repeated, with 1, 2 and 3 instances, judged per
-  5 s window against the SLO.
-- **Fewer Redis round trips:** combine the claim with admission, and register and clear the pending entry in one
-  script each.
-- **Client retry budgets and a server Retry-After that grows** (and is jittered) while an outage lasts.
-- **The Kafka batch queue during peaks:** queue batch charges instead of refusing them, and spend the quiet periods
-  on them.
-- **Shared provider health** across instances, if the learning cost above matters at more instances.
+- **The full target test (step 50):** every traffic pattern against every problem, repeated, with 1, 2 and 3
+  servers, checked against the target in each 5-second slice.
+- **Fewer trips to Redis:** combine checking the payment ID with the speed limits, and do the "check later" list
+  bookkeeping in one step each.
+- **A retry cap in the clients,** and a server-side `Retry-After` wait that grows (with some randomness) while an
+  outage lasts.
+- **Using the Kafka queue at busy times:** park batch payments instead of turning them away, and handle them in the
+  quiet periods.
+- **Sharing provider health between servers,** if learning separately matters with more servers.
 
-## Reproducing
+## Running the tests yourself
 
-Requirements: JDK 25+, Docker with Compose v2. The commands below are run from the repository root.
+You need Java 25 or newer, and Docker with Compose v2. Run these from the project folder.
 
 ```bash
-# The stack at half scale with monitoring: 2 instances, nginx :8080, Grafana :3000 (dashboard /d/flowcontrol)
+# The setup at half size with graphs: 2 servers, nginx on :8080, Grafana on :3000 (dashboard at /d/flowcontrol)
 INSTANCES=2 docker compose -f compose.yaml -f compose.bench.yaml --profile monitor up --build -d --wait
-docker compose stop kafka   # benchmarks use direct batch charges
+docker compose stop kafka   # the tests send batch payments directly
 
-# Steady 450/s for 60 s with k6 (Git Bash on Windows: prefix with MSYS_NO_PATHCONV=1)
+# 450 payments a second for 60 s with k6 (Windows Git Bash: put MSYS_NO_PATHCONV=1 first)
 docker compose --profile bench run --rm --no-deps k6 run -q -e RATE=450 -e DURATION=60s /scripts/charges.js
 
-# A traffic shape: SHAPE=ramp|flash|daily|spikes, or RETRY=naive|backoff for retrying clients
+# A traffic pattern (SHAPE=ramp|flash|daily|spikes) or retrying clients (RETRY=naive|backoff), then the table
 docker compose --profile bench run --rm --no-deps k6 run -q -e SHAPE=flash --out json=/results/flash.json.gz /scripts/charges.js
 python k6/timeline.py target/k6/flash.json.gz
 
-# Faults on a schedule (needs the instances routed through Toxiproxy)
+# Problems on a timetable (the servers must go through Toxiproxy)
 REDIS_HOST=toxiproxy SIMULATOR_URL=http://toxiproxy:9090 INSTANCES=2 \
   docker compose -f compose.yaml -f compose.bench.yaml --profile chaos --profile monitor up --build -d --wait
 python k6/chaos.py demo "20+20 slow provider-c 20" "55+15 cut redis" "85+15 kill flowcontrol-2"
 python k6/timeline.py target/k6/demo.json.gz
 
-# The in-process benchmark of weeks 1-5 (Windows: use ; as the classpath separator)
+# The week 1-5 tests, all in one program (Windows: use ; instead of : in CP)
 sh ./mvnw -q package -DskipTests
 CP="target/classes:$(sh ./mvnw -q dependency:build-classpath -Dmdep.outputFile=/dev/stdout)"
 java -cp "$CP" io.flowcontrol.Main

@@ -45,7 +45,7 @@ flowchart LR
     prometheus["Prometheus + Grafana<br/>graphs"] -->|"reads numbers"| app
 ```
 
-[docs/RESULTS.md](docs/RESULTS.md#the-system) has a more detailed drawing, showing each step a payment goes through.
+[docs/RESULTS.md](docs/RESULTS.md#how-it-is-built) has a more detailed drawing, showing each step a payment goes through.
 
 ## Try it
 
@@ -181,5 +181,5 @@ Run the tests with `sh ./mvnw -q test`. The reports go to `target/surefire-repor
 ## Status
 
 This is a learning project, built step by step over eight weeks. The providers are fake, so the results show how
-the ideas behave, not how any real payment company performs. [docs/RESULTS.md](docs/RESULTS.md#limits-of-this-study)
+the ideas behave, not how any real payment company performs. [docs/RESULTS.md](docs/RESULTS.md#limits-of-these-tests)
 lists the limits and what's still open.
