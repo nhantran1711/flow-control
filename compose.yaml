@@ -81,6 +81,27 @@ services:
     image: grafana/k6:2.4.0
     profiles: [bench]
     volumes: ["./k6:/scripts:ro", "./target/k6:/results"] # results (--out json=/results/...) land in target/, which git ignores
+    environment: # with -o experimental-prometheus-rw, k6 pushes its metrics into Prometheus (step 52)
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(50),p(99),max
+
+  prometheus: # scrapes every instance's /actuator/prometheus 
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/prometheus.yml", "--web.enable-remote-write-receiver", "--storage.tsdb.retention.time=2d"]
+    configs: [{ source: prometheus, target: /prometheus.yml }]
+    ports: ["9091:9090"] # 9090 is the simulator's
+    profiles: [monitor]
+
+  grafana: # dashboards on :3000, no login (local only); its Prometheus datasource comes from config, not clicks
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    configs: [{ source: grafana-datasource, target: /etc/grafana/provisioning/datasources/prometheus.yaml }]
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+    profiles: [monitor]
 
   toxiproxy: 
     image: ghcr.io/shopify/toxiproxy:2.12.0
@@ -110,3 +131,15 @@ configs:
     content: |
       [{"name": "redis", "listen": "0.0.0.0:6379", "upstream": "redis:6379", "enabled": true},
        {"name": "simulator", "listen": "0.0.0.0:9090", "upstream": "simulator:9090", "enabled": true}]
+  prometheus: # pull: every 5 s from each instance (flowcontrol-3 shows as down without the "three" profile)
+    content: |
+      global: { scrape_interval: 5s }
+      scrape_configs:
+        - job_name: flowcontrol
+          metrics_path: /actuator/prometheus
+          static_configs: [{ targets: ["flowcontrol-1:8080", "flowcontrol-2:8080", "flowcontrol-3:8080"] }]
+  grafana-datasource: # fixed uid, so the dashboard (step 53) can refer to it
+    content: |
+      apiVersion: 1
+      datasources:
+        - { name: Prometheus, uid: prometheus, type: prometheus, url: "http://prometheus:9090", isDefault: true, jsonData: { timeInterval: 5s } }
