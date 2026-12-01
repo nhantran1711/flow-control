@@ -159,7 +159,7 @@ public class Main {
     }
 
     // What one run measured
-    private record Metrics(double rejected, double failed, double unknown, double hidden, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
+    private record Metrics(double rejected, double failed, double unknown, double hidden, double doubleCharges, double p99, double checkoutRejected, double stillUnknown, double modeSwitches, double onAtMs) {}
 
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("--http")) {
@@ -250,7 +250,7 @@ public class Main {
         List<Controller.Decision> decisions = controller.decisions();
         long switches = decisions.stream().filter(d -> d.change().startsWith("systemic mode")).count();
         long onAtMs = decisions.stream().filter(d -> d.change().startsWith("systemic mode on")).mapToLong(d -> d.tick() * 100).findFirst().orElse(-1);
-        return measure(ledgerApproved, routed, service.openUnknowns(), switches, onAtMs);
+        return measure(ledgerApproved, SimulatedProvider.doubleCharges(providers), routed, service.openUnknowns(), switches, onAtMs);
     }
 
     // Sizes a provider from its capacity with Little's law (A: 40 workers, line of 100)
@@ -315,7 +315,7 @@ public class Main {
     }
 
     // Compares what the caller saw with what the providers' books say actually happened
-    private static Metrics measure(long ledgerApproved, List<Routed> routed, int stillUnknown, long switches, long onAtMs) {
+    private static Metrics measure(long ledgerApproved, long doubleCharges, List<Routed> routed, int stillUnknown, long switches, long onAtMs) {
         Map<ChargeOutcome, Integer> counts = new EnumMap<>(ChargeOutcome.class);
         List<Duration> answered = new ArrayList<>();
 
@@ -339,6 +339,7 @@ public class Main {
                 percent(counts.getOrDefault(ChargeOutcome.FAILED, 0), total),
                 percent(counts.getOrDefault(ChargeOutcome.UNKNOWN, 0), total),
                 hidden,
+                doubleCharges, // keys the providers approved more than once (must be 0)
                 percentileMillis(answered, 0.99),
                 rejectedPercent(routed, Priority.INTERACTIVE),
                 stillUnknown, // UNKNOWNs nobody has settled: without the reconciler, all of them until a client asks
@@ -355,14 +356,14 @@ public class Main {
     // One table per load: a row per mode, each cell the median and the range over the repeats
     private static void printSummary(Load load, Map<String, List<Metrics>> results) {
         System.out.printf("%n== %s%n", load.name());
-        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n",
-                "", "rejected", "failed", "UNKNOWN", "hidden charges", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
+        System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-14s %-20s %-14s %-12s %s%n",
+                "", "rejected", "failed", "UNKNOWN", "hidden charges", "double charges", "P99 ms", "checkout rejected", "still unknown", "switches", "on at ms");
 
         for (Map.Entry<String, List<Metrics>> row : results.entrySet()) {
             List<Metrics> runs = row.getValue();
-            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-14s %-20s %-14s %-12s %s%n", row.getKey(),
+            System.out.printf("  %-16s %-20s %-18s %-20s %-16s %-16s %-14s %-20s %-14s %-12s %s%n", row.getKey(),
                     spread(runs, Metrics::rejected, "%.1f%%"), spread(runs, Metrics::failed, "%.1f%%"), spread(runs, Metrics::unknown, "%.1f%%"),
-                    spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::p99, "%.0f"),
+                    spread(runs, Metrics::hidden, "%,.0f"), spread(runs, Metrics::doubleCharges, "%.0f"), spread(runs, Metrics::p99, "%.0f"),
                     spread(runs, Metrics::checkoutRejected, "%.1f%%"), spread(runs, Metrics::stillUnknown, "%.0f"), spread(runs, Metrics::modeSwitches, "%.0f"), spread(runs, Metrics::onAtMs, "%.0f"));
         }
     }
@@ -424,6 +425,7 @@ public class Main {
     // One run over HTTP: open-loop arrivals as in-process, faults via the simulator, the truth from its ledger, mode switches from /controller
     private static Metrics httpRun(String target, List<String> instances, Load load) throws Exception {
         long approvedBefore = ledgerApproved();
+        long doublesBefore = getJson(SIMULATOR + "/sim/double-charges").asLong();
         Map<String, Long> tickBefore = new HashMap<>();
         for (String instance : instances) {
             tickBefore.put(instance, getJson(instance + "/controller").path("latest").path("tick").asLong());
@@ -471,7 +473,7 @@ public class Main {
                 }
             }
         }
-        return measure(ledgerApproved() - approvedBefore, routed, noAnswer, switches, onAtMs);
+        return measure(ledgerApproved() - approvedBefore, getJson(SIMULATOR + "/sim/double-charges").asLong() - doublesBefore, routed, noAnswer, switches, onAtMs);
     }
 
     // One charge over HTTP; the status code says what happened (as the API maps it); null if no answer came at all
