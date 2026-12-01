@@ -10,12 +10,15 @@ import io.flowcontrol.provider.ChargeOutcome;
 import io.flowcontrol.provider.ChargeResult;
 import io.flowcontrol.provider.Provider;
 import io.flowcontrol.routing.Router;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.Timer;
 import java.io.Serial;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -104,7 +107,26 @@ public class ChargeService {
         return charge(merchant, key, amountCents, Priority.INTERACTIVE);
     }
 
+    // Every charge timed into flowcontrol.charges by outcome, priority and provider (step 51); a no-op outside Spring (no registry)
     public Charge charge(String merchant, String key, long amountCents, Priority priority) throws InterruptedException {
+        long start = System.nanoTime();
+        
+        String outcome = "ERROR", provider = "none"; // ERROR: an exception, e.g. the idempotency store unreachable (503)
+        
+        try {
+            Charge charge = chargeUnmeasured(merchant, key, amountCents, priority);
+            
+            outcome = charge.outcome().name();
+            provider = charge.provider() == null ? "none" : charge.provider();
+            
+            return charge;
+        } finally {
+            Timer.builder("flowcontrol.charges").tag("outcome", outcome).tag("priority", priority.name()).tag("provider", provider)
+                    .register(Metrics.globalRegistry).record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private Charge chargeUnmeasured(String merchant, String key, long amountCents, Priority priority) throws InterruptedException {
         Key id = new Key(merchant, key);
 
         // 1. Choose the provider first, so the claim records where the charge went and it can be looked up there later
