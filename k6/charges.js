@@ -51,6 +51,7 @@ const answeredMs = new Trend('answered_ms', true); // only answers with a real l
 const attempts = new Counter('attempts'); // HTTP requests, retries included: attempts / charges is the amplification
 
 // The retry strategy is determined by the RETRY environment variable. If RETRY is set to 'none', no retries will be attempted. If it is set to 'naive', retries will be attempted immediately without any delay. Otherwise, the pause function calculates a delay based on the Retry-After header or an exponential backoff strategy with some randomness.
+const RETRY = __ENV.RETRY || 'none';
 const TRIES = 5;
 const pause = (attempt, res) => {
   if (RETRY === 'naive') {
