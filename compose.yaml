@@ -98,7 +98,10 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
-    configs: [{ source: grafana-datasource, target: /etc/grafana/provisioning/datasources/prometheus.yaml }]
+    configs:
+      - { source: grafana-datasource, target: /etc/grafana/provisioning/datasources/prometheus.yaml }
+      - { source: grafana-dashboards, target: /etc/grafana/provisioning/dashboards/flowcontrol.yaml }
+    volumes: ["./grafana:/var/lib/grafana/dashboards:ro"] # grafana-dashboards config points to this folder, which contains JSON dashboards (step 53)
     ports: ["3000:3000"]
     depends_on: [prometheus]
     profiles: [monitor]
@@ -143,3 +146,8 @@ configs:
       apiVersion: 1
       datasources:
         - { name: Prometheus, uid: prometheus, type: prometheus, url: "http://prometheus:9090", isDefault: true, jsonData: { timeInterval: 5s } }
+  grafana-dashboards: # load every dashboard file in the mounted folder; edits in the UI can't be saved over it (the file is the truth)
+    content: |
+      apiVersion: 1
+      providers:
+        - { name: flowcontrol, type: file, allowUiUpdates: false, updateIntervalSeconds: 10, options: { path: /var/lib/grafana/dashboards } }
